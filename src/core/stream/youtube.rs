@@ -559,19 +559,99 @@ fn yt_download(
         return Err("Некорректный ID YouTube".into());
     }
     let url = format!("https://music.youtube.com/watch?v={}", item.id);
-    let args = [
+    let ffmpeg = find_ffmpeg();
+    let ffmpeg_dir = ffmpeg
+        .as_ref()
+        .and_then(|exe| exe.parent())
+        .map(|dir| dir.to_string_lossy().into_owned());
+    let args = download_args(&tpl_str, &url, ffmpeg_dir.as_deref());
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+
+    run_yt_dlp_with_auth(&bin, &args, session)?;
+    let title = if ffmpeg.is_some() {
+        item.title.clone()
+    } else {
+        format!("{} (без обложки и тегов: не найден ffmpeg)", item.title)
+    };
+    Ok((title, dest_dir.clone()))
+}
+
+/// yt-dlp arguments for saving one track. The audio is kept as YouTube serves it (AAC in m4a,
+/// no re-encoding: 128k, or 256k with a Premium login). With ffmpeg, the cover (cropped square,
+/// like YouTube Music shows it) and artist / title / album tags are embedded too.
+fn download_args(template: &str, url: &str, ffmpeg_dir: Option<&str>) -> Vec<String> {
+    let mut args: Vec<String> = [
         "--ignore-config",
         "--no-playlist",
         "--no-overwrites",
+        // "Artist - Topic" auto-channels: keep only the artist name for tags and file names.
+        "--replace-in-metadata",
+        "uploader,channel,creator",
+        r" - Topic$",
+        "",
         "-f",
         "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio",
         "-o",
-        tpl_str.as_str(),
-        url.as_str(),
-    ];
+        template,
+    ]
+    .map(String::from)
+    .to_vec();
+    if let Some(dir) = ffmpeg_dir {
+        args.extend(
+            [
+                "--ffmpeg-location",
+                dir,
+                "--embed-metadata",
+                // Plain videos have no artist / track tags: fall back to channel and title.
+                "--parse-metadata",
+                "%(artist,uploader)s:%(meta_artist)s",
+                "--parse-metadata",
+                "%(track,title)s:%(meta_title)s",
+                // Leave out the YouTube category ("Music") and the long description / URL.
+                "--parse-metadata",
+                ":(?P<meta_genre>)",
+                "--parse-metadata",
+                ":(?P<meta_comment>)",
+                "--parse-metadata",
+                ":(?P<meta_description>)",
+                "--parse-metadata",
+                ":(?P<meta_synopsis>)",
+                "--parse-metadata",
+                ":(?P<meta_purl>)",
+                "--embed-thumbnail",
+                "--convert-thumbnails",
+                "jpg",
+                "--ppa",
+                // yt-dlp splits this like a shell: the single quotes reach ffmpeg's filter parser.
+                r#"ThumbnailsConvertor+FFmpeg_o:-c:v mjpeg -qmin 1 -qscale:v 1 -vf crop="'if(gt(ih,iw),iw,ih)':'if(gt(iw,ih),ih,iw)'""#,
+            ]
+            .map(String::from),
+        );
+    }
+    args.push(url.to_owned());
+    args
+}
 
-    run_yt_dlp_with_auth(&bin, &args, session)?;
-    Ok((item.title.clone(), dest_dir.clone()))
+/// ffmpeg is needed to embed covers and tags. Looks next to the player, on PATH and in
+/// winget's link folder.
+pub fn find_ffmpeg() -> Option<PathBuf> {
+    let name = format!("ffmpeg{}", std::env::consts::EXE_SUFFIX);
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        dirs.push(dir.to_path_buf());
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&path));
+    }
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        dirs.push(PathBuf::from(local).join("Microsoft").join("WinGet").join("Links"));
+    }
+    dirs.into_iter()
+        .map(|dir| dir.join(&name))
+        .find(|candidate| candidate.is_file())
 }
 
 fn install_yt_dlp_helper() -> StreamResult {
@@ -645,6 +725,32 @@ mod tests {
             },
             duration_ms: None,
         }
+    }
+
+    #[test]
+    fn downloads_keep_the_original_audio_and_embed_cover_and_tags_only_with_ffmpeg() {
+        let url = "https://music.youtube.com/watch?v=SampleID001";
+        let plain = download_args("D:/Music/%(title)s.%(ext)s", url, None);
+        assert_eq!(plain.last().map(String::as_str), Some(url));
+        assert!(plain.contains(&"bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio".into()));
+        for flag in ["--embed-metadata", "--embed-thumbnail", "-x", "--audio-format"] {
+            assert!(!plain.contains(&flag.into()), "{flag}");
+        }
+
+        let full = download_args("D:/Music/%(title)s.%(ext)s", url, Some("C:/ffmpeg/bin"));
+        assert_eq!(full.last().map(String::as_str), Some(url));
+        let after = |flag: &str| {
+            let i = full.iter().position(|a| a == flag).unwrap();
+            full[i + 1].clone()
+        };
+        assert_eq!(after("--ffmpeg-location"), "C:/ffmpeg/bin");
+        assert_eq!(after("--convert-thumbnails"), "jpg");
+        assert!(full.contains(&"--embed-metadata".into()));
+        assert!(full.contains(&"--embed-thumbnail".into()));
+        assert!(full.contains(&"%(artist,uploader)s:%(meta_artist)s".into()));
+        assert!(full.contains(&"%(track,title)s:%(meta_title)s".into()));
+        // No re-encoding of the audio itself.
+        assert!(!full.contains(&"-x".into()) && !full.contains(&"--audio-format".into()));
     }
 
     #[test]
