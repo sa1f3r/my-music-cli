@@ -16,6 +16,8 @@ pub enum SettingsAction {
     #[cfg(windows)]
     OutputMode,
     SpeedPitch,
+    DownloadFormat,
+    InstallLame,
     InstallHelper,
     YtmAccount(AccountAction),
     PlayerView,
@@ -265,6 +267,31 @@ fn rows(app: &App) -> Vec<Row> {
             rows.push(Row::info("helper_error", message.clone()));
         }
     }
+    rows.push(Row::action(
+        SettingsAction::DownloadFormat,
+        if app.config.download_mp3 {
+            "Формат скачивания (D) · mp3 320k (перекодирование) [F]"
+        } else {
+            "Формат скачивания (D) · opus (оригинал YouTube) [F]"
+        },
+    ));
+    if app.ytm.capabilities.lame {
+        rows.push(Row::info("lame", "mp3-кодировщик LAME · найден"));
+    } else {
+        let mut row = Row::action(
+            SettingsAction::InstallLame,
+            if app.ytm.lame_installing {
+                "mp3-кодировщик LAME · загружается…"
+            } else {
+                "mp3-кодировщик LAME · установить [L] (нужен только для mp3)"
+            },
+        );
+        row.pending = app.ytm.lame_installing;
+        rows.push(row);
+        if let Some(message) = &app.ytm.lame_error {
+            rows.push(Row::info("lame_error", message.clone()));
+        }
+    }
     rows.push(Row::info(
         "js_runtime",
         app.ytm.capabilities.runtime.map_or_else(
@@ -359,6 +386,9 @@ pub fn activate(app: &mut App, action: SettingsAction) {
         #[cfg(windows)]
         SettingsAction::OutputMode => app.toggle_output_mode(),
         SettingsAction::SpeedPitch => app.toggle_speed_pitch(),
+        SettingsAction::DownloadFormat => app.toggle_download_format(),
+        SettingsAction::InstallLame if !app.ytm.capabilities.lame => app.install_lame(),
+        SettingsAction::InstallLame => {}
         SettingsAction::InstallHelper if !app.ytm.capabilities.helper => app.install_yt_dlp(),
         SettingsAction::InstallHelper => {}
         SettingsAction::YtmAccount(action) => app.ytm_account_action(action),

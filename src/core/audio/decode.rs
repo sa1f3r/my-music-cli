@@ -78,6 +78,11 @@ fn build_codec_registry() -> CodecRegistry {
 }
 
 impl TrackDecoder {
+    /// Decode at 1.0x whatever the speed knob says (for converting files, not playback).
+    pub fn ignore_speed_knob(&mut self) {
+        self.speed_override = Some((1.0, true));
+    }
+
     pub fn open(
         playable: &Playable,
         out_rate: u32,

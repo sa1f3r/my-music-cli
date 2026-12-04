@@ -156,6 +156,7 @@ impl App {
         app.ytm.capabilities = YtmCapabilities {
             helper: find_yt_dlp().is_some(),
             runtime: find_js_runtime(),
+            lame: crate::core::stream::lame::find_lame().is_some(),
         };
         app.folder_presets = suggested_music_folders();
         app.show_folder_picker = show_folder_picker;
@@ -370,6 +371,19 @@ impl App {
                 StreamResult::YtHelperFailed(message) => {
                     self.ytm.helper_installing = false;
                     self.ytm.helper_error = Some(message.clone());
+                    self.set_status(message);
+                }
+                StreamResult::LameInstalled(path) => {
+                    self.ytm.lame_installing = false;
+                    self.ytm.lame_error = None;
+                    self.ytm.capabilities.lame = true;
+                    self.hitboxes.invalidate();
+                    self.set_status(format!("LAME установлен: {}", path.display()));
+                }
+                StreamResult::LameFailed(message) => {
+                    self.ytm.lame_installing = false;
+                    self.ytm.lame_error = Some(message.clone());
+                    self.hitboxes.invalidate();
                     self.set_status(message);
                 }
                 StreamResult::RadioSearchFailed(message) => {
@@ -881,12 +895,17 @@ impl App {
             self.set_status("Сначала выбери папку библиотеки (O → C)");
             return;
         };
+        if self.config.download_mp3 && !self.ytm.capabilities.lame {
+            self.set_status("Для mp3 нужен LAME: Настройки (O) → L, или переключи формат на opus (F)");
+            return;
+        }
         self.set_status(format!("Скачиваю «{}» в {}...", item.title, dest.display()));
         let _ = self.stream_req_tx.try_send(StreamRequest::YtDownload {
             session: self.ytm.account.session.clone(),
             generation: self.ytm.session_generation,
             item,
             dest_dir: dest,
+            mp3: self.config.download_mp3,
         });
     }
 
@@ -898,6 +917,26 @@ impl App {
         }
         self.start_library_scan();
         self.set_status("Обновляю список треков…");
+    }
+
+    pub fn install_lame(&mut self) {
+        if self.ytm.lame_installing || self.ytm.capabilities.lame {
+            return;
+        }
+        self.ytm.lame_error = None;
+        if self.stream_req_tx.try_send(StreamRequest::InstallLame).is_ok() {
+            self.ytm.lame_installing = true;
+            self.hitboxes.invalidate();
+            self.set_status("Скачиваю mp3-кодировщик LAME с GitHub…");
+        } else {
+            self.ytm.lame_error = Some("Установщик занят. Попробуй ещё раз".into());
+        }
+    }
+
+    pub fn toggle_download_format(&mut self) {
+        self.config.download_mp3 = !self.config.download_mp3;
+        self.hitboxes.invalidate();
+        self.persist_config();
     }
 
     pub fn install_yt_dlp(&mut self) {

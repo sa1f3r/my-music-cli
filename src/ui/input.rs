@@ -103,6 +103,8 @@ fn handle_key(app: &mut App, key: KeyEvent) {
                 KeyCode::Char('i' | 'I') => Some(SettingsAction::InstallHelper),
                 KeyCode::Char('a' | 'A') => Some(SettingsAction::Icons),
                 KeyCode::Char('t' | 'T') => Some(SettingsAction::SpeedPitch),
+                KeyCode::Char('f' | 'F') => Some(SettingsAction::DownloadFormat),
+                KeyCode::Char('l' | 'L') => Some(SettingsAction::InstallLame),
                 KeyCode::Enter => Some(settings::focused(app)),
                 _ => None,
             };
@@ -607,6 +609,13 @@ mod tests {
         assert!(!app.config.speed_changes_pitch && !speed::change_pitch());
         press(&mut app, KeyCode::Char('t'));
         assert!(app.config.speed_changes_pitch);
+
+        // Download format: opus by default, F switches to mp3 and back.
+        assert!(!app.config.download_mp3);
+        press(&mut app, KeyCode::Char('f'));
+        assert!(app.config.download_mp3);
+        press(&mut app, KeyCode::Char('F'));
+        assert!(!app.config.download_mp3);
     }
 
     #[test]

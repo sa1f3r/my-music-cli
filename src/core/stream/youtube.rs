@@ -1,7 +1,7 @@
 use crate::config::{app_data_dir, atomic_write};
 use crate::core::queue::ResolveKey;
 use crate::core::stream::radio::search_radio_stations;
-use crate::core::stream::save;
+use crate::core::stream::{lame, save};
 use crate::core::types::{RadioStation, TrackSource, YtTrackItem};
 use crate::core::ytm::{innertube, model::valid_video_id, session::Session};
 use crossbeam_channel::{Receiver, Sender, bounded};
@@ -43,8 +43,11 @@ pub enum StreamRequest {
         dest_dir: PathBuf,
         session: Session,
         generation: u64,
+        /// Re-encode to MP3 (needs LAME) instead of keeping the original Opus.
+        mp3: bool,
     },
     YtInstallHelper,
+    InstallLame,
     RadioSearch {
         query: String,
     },
@@ -58,6 +61,8 @@ pub enum StreamResult {
     },
     YtHelperInstalled(PathBuf),
     YtHelperFailed(String),
+    LameInstalled(PathBuf),
+    LameFailed(String),
     RadioSearchFailed(String),
     RadioSearchDone(Vec<RadioStation>),
 }
@@ -100,11 +105,16 @@ pub fn spawn_stream_worker() -> (Sender<StreamRequest>, Receiver<StreamResult>) 
                         dest_dir,
                         session,
                         generation,
+                        mp3,
                     } => StreamResult::YtDownload {
                         generation,
-                        result: yt_download(&item, &dest_dir, &session),
+                        result: yt_download(&item, &dest_dir, &session, mp3),
                     },
                     StreamRequest::YtInstallHelper => install_yt_dlp_helper(),
+                    StreamRequest::InstallLame => match lame::install_lame() {
+                        Ok(path) => StreamResult::LameInstalled(path),
+                        Err(e) => StreamResult::LameFailed(e),
+                    },
                     StreamRequest::RadioSearch { query } => match search_radio_stations(&query) {
                         Ok(list) => StreamResult::RadioSearchDone(list),
                         Err(e) => StreamResult::RadioSearchFailed(e),
@@ -547,9 +557,15 @@ fn yt_download(
     item: &YtTrackItem,
     dest_dir: &PathBuf,
     session: &Session,
+    mp3: bool,
 ) -> Result<(String, PathBuf), String> {
     let Some(bin) = find_yt_dlp() else {
         return Err(format!("{YT_DLP_BIN_NAME} не найден"));
+    };
+    let lame = if mp3 {
+        Some(lame::find_lame().ok_or("Для mp3 нужен LAME: Настройки (O) → L")?)
+    } else {
+        None
     };
     let _ = std::fs::create_dir_all(dest_dir);
     // YouTube Music tracks carry artist/track tags; uploader/title cover plain videos
@@ -575,11 +591,34 @@ fn yt_download(
         .map(PathBuf::from)
         .filter(|p| p.is_file())
         .ok_or("yt-dlp не сообщил, куда сохранил файл")?;
+    let (downloaded, converted) = match &lame {
+        Some(lame) => match to_mp3(lame, &downloaded) {
+            Ok(mp3) => (mp3, None),
+            Err(e) => (downloaded, Some(format!("mp3 не получился ({e}), оставлен оригинал"))),
+        },
+        None => (downloaded, None),
+    };
     let finished = match finish_download(&downloaded, &info, item) {
         Ok(()) => item.title.clone(),
         Err(e) => format!("{} (без обложки и тегов: {e})", item.title),
     };
+    let finished = match converted {
+        Some(note) => format!("{finished} ({note})"),
+        None => finished,
+    };
     Ok((finished, dest_dir.clone()))
+}
+
+/// Re-encodes the downloaded file to `.mp3` next to it and removes the original.
+fn to_mp3(lame: &Path, downloaded: &Path) -> Result<PathBuf, String> {
+    let target = downloaded.with_extension("mp3");
+    let tmp = downloaded.with_extension("mp3.part");
+    lame::encode_mp3(lame, downloaded, &tmp).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })?;
+    std::fs::rename(&tmp, &target).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(downloaded);
+    Ok(target)
 }
 
 /// WebM/Opus becomes a plain `.opus` file (same audio, repacked); then tags and cover go in.

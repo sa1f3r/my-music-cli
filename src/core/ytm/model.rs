@@ -193,6 +193,8 @@ pub struct YtmPage {
 pub struct YtmCapabilities {
     pub helper: bool,
     pub runtime: Option<&'static str>,
+    /// LAME (optional MP3 encoder for downloads) is installed.
+    pub lame: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
