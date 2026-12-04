@@ -2,6 +2,7 @@ pub mod decode;
 #[cfg(windows)]
 pub mod exclusive;
 pub mod shared;
+pub mod speed;
 
 use crate::core::queue::QueueTransition;
 use crate::core::stream::http_source::EXPIRED_URL;

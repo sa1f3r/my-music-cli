@@ -13,6 +13,7 @@ use crate::config::{
 use crate::core::art::{ArtLoaded, ArtRequest, CoverRenderer, CoverTexture, spawn_art_worker};
 use crate::core::audio::AudioEngine;
 use crate::core::audio::shared::list_output_devices;
+use crate::core::audio::speed;
 use crate::core::fft::AudioAnalyzer;
 use crate::core::library::{LibraryEvent, index::deduplicate_roots};
 use crate::core::lyrics::{LyricsLoaded, LyricsRequest, LyricsState, spawn_lyrics_worker};
@@ -134,7 +135,10 @@ pub struct App {
 
 impl App {
     pub fn new(cli_paths: Vec<PathBuf>) -> Result<Self, String> {
-        let config = load_config();
+        let mut config = load_config();
+        config.playback_speed = speed::clamp_speed(config.playback_speed);
+        speed::set_speed(config.playback_speed);
+        speed::set_change_pitch(config.speed_changes_pitch);
         let startup = resolve_startup_library(&cli_paths, &config);
         let (roots, persist_roots, show_folder_picker, startup_status) = match startup {
             StartupLibrary::Ready { roots, origin } => {
@@ -579,6 +583,31 @@ impl App {
         self.persist_config();
     }
 
+    pub fn adjust_speed(&mut self, delta: f32) {
+        self.set_speed(self.config.playback_speed + delta);
+    }
+
+    pub fn set_speed(&mut self, value: f32) {
+        self.config.playback_speed = speed::clamp_speed(value);
+        speed::set_speed(self.config.playback_speed);
+        if self.playing_live_stream() {
+            self.set_status("Скорость не меняется для радио: это живой эфир");
+        }
+        self.persist_config();
+    }
+
+    pub fn toggle_speed_pitch(&mut self) {
+        self.config.speed_changes_pitch = !self.config.speed_changes_pitch;
+        speed::set_change_pitch(self.config.speed_changes_pitch);
+        self.hitboxes.invalidate();
+        self.persist_config();
+    }
+
+    fn playing_live_stream(&self) -> bool {
+        self.current_track()
+            .is_some_and(|t| matches!(t.source, TrackSource::LiveStream { .. }))
+    }
+
     pub fn cycle_cover_mode(&mut self) {
         self.hitboxes.invalidate();
         self.config.cover_mode = self.config.cover_mode.next();
@@ -810,18 +839,38 @@ impl App {
         }
     }
 
+    /// `D`: downloads the YouTube track that is playing now (from any tab or view); with nothing
+    /// from YouTube playing, falls back to the card selected in the YouTube tab.
     pub fn download_selected_yt(&mut self) {
-        if self.active_tab != SourceTab::YouTube {
+        let playing = self
+            .queue
+            .current()
+            .filter(|entry| self.snapshot.track_id == Some(entry.track_id))
+            .and_then(|entry| match &entry.source {
+                QueueSource::Ytm(item) => Some(item.clone()),
+                _ => None,
+            });
+        let item = match playing {
+            Some(item) => item,
+            None if self.active_tab == SourceTab::YouTube => {
+                let Some(YtmItem::Track { item, .. }) = self.ytm.selected().cloned() else {
+                    return;
+                };
+                item
+            }
+            None => {
+                self.set_status("Сейчас не играет трек с YouTube — нечего скачивать");
+                return;
+            }
+        };
+        if !self.ytm.capabilities.helper {
+            self.set_status("Для скачивания нужен yt-dlp: открой вкладку YouTube (2) и нажми I");
             return;
         }
-        let Some(YtmItem::Track { item, .. }) = self.ytm.selected().cloned() else {
+        let Some(dest) = self.roots.first().cloned() else {
+            self.set_status("Сначала выбери папку библиотеки (O → C)");
             return;
         };
-        let dest = self
-            .roots
-            .first()
-            .cloned()
-            .unwrap_or_else(|| PathBuf::from("."));
         self.set_status(format!("Скачиваю «{}» в {}...", item.title, dest.display()));
         let _ = self.stream_req_tx.try_send(StreamRequest::YtDownload {
             session: self.ytm.account.session.clone(),
@@ -829,6 +878,16 @@ impl App {
             item,
             dest_dir: dest,
         });
+    }
+
+    /// Rescans the library folders so newly added or downloaded files show up without a restart.
+    pub fn refresh_local_library(&mut self) {
+        if self.roots.is_empty() {
+            self.set_status("Папка библиотеки не выбрана (O → C)");
+            return;
+        }
+        self.start_library_scan();
+        self.set_status("Обновляю список треков…");
     }
 
     pub fn install_yt_dlp(&mut self) {

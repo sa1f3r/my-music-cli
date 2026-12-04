@@ -15,6 +15,7 @@ pub enum SettingsAction {
     Device(Option<String>),
     #[cfg(windows)]
     OutputMode,
+    SpeedPitch,
     InstallHelper,
     YtmAccount(AccountAction),
     PlayerView,
@@ -237,6 +238,14 @@ fn rows(app: &App) -> Vec<Row> {
         row.pending = switching.is_some();
         rows.push(row);
     }
+    rows.push(Row::action(
+        SettingsAction::SpeedPitch,
+        if app.config.speed_changes_pitch {
+            "Скорость меняет тональность · да (slowed / sped up) [T]"
+        } else {
+            "Скорость меняет тональность · нет (тон сохраняется) [T]"
+        },
+    ));
 
     rows.push(Row::section("YouTube Music и авторизация"));
     if app.ytm.capabilities.helper {
@@ -349,6 +358,7 @@ pub fn activate(app: &mut App, action: SettingsAction) {
         SettingsAction::Device(device) => app.apply_selected_device(device),
         #[cfg(windows)]
         SettingsAction::OutputMode => app.toggle_output_mode(),
+        SettingsAction::SpeedPitch => app.toggle_speed_pitch(),
         SettingsAction::InstallHelper if !app.ytm.capabilities.helper => app.install_yt_dlp(),
         SettingsAction::InstallHelper => {}
         SettingsAction::YtmAccount(action) => app.ytm_account_action(action),

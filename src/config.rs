@@ -35,6 +35,10 @@ pub struct AppConfig {
     pub favorite_stations: Vec<RadioStation>,
     #[serde(default)]
     pub ytm_save_session: bool,
+    /// Playback speed, 0.5..=2.0.
+    pub playback_speed: f32,
+    /// `true`: pitch follows speed (slowed / sped up). `false`: pitch is preserved.
+    pub speed_changes_pitch: bool,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_json::Value>,
 }
@@ -78,6 +82,8 @@ impl Default for AppConfig {
             output_mode: OutputMode::Shared,
             favorite_stations: Vec::new(),
             ytm_save_session: false,
+            playback_speed: 1.0,
+            speed_changes_pitch: true,
             extra: BTreeMap::new(),
         }
     }
@@ -218,6 +224,8 @@ fn merge_config_changes(saved: &mut AppConfig, previous: &AppConfig, current: &A
         zen_hands,
         transition_particles,
         favorite_stations,
+        playback_speed,
+        speed_changes_pitch,
     );
     let current_output = (&current.audio_device, current.output_mode);
     let previous_output = (&previous.audio_device, previous.output_mode);

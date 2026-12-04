@@ -6,6 +6,7 @@ pub struct ControlIcons {
     repeat: [&'static str; 3],
     volume: [&'static str; 3],
     shuffle: [&'static str; 2],
+    speed: &'static str,
     pub previous: &'static str,
     pub play: &'static str,
     pub next: &'static str,
@@ -18,6 +19,7 @@ impl ControlIcons {
                 repeat: ["↻", "↻", "①"],
                 volume: ["◀×", "◀)", "◀))"],
                 shuffle: ["⇉", "⤨"],
+                speed: "»",
                 previous: "|◀",
                 play: "▶",
                 next: "▶|",
@@ -26,6 +28,7 @@ impl ControlIcons {
                 repeat: ["-", "R", "1"],
                 volume: ["<x", "<)", "<))"],
                 shuffle: ["--", "X"],
+                speed: ">>",
                 previous: "|<",
                 play: ">",
                 next: ">|",
@@ -52,6 +55,14 @@ impl ControlIcons {
             _ => self.volume[2],
         };
         format!("{icon} {percent}%")
+    }
+
+    pub fn speed(&self, speed: f32) -> String {
+        format!("{} {speed:.2}x", self.speed)
+    }
+
+    pub fn speed_width(&self) -> u16 {
+        cells(&self.speed(1.0))
     }
 
     pub fn aux_widths(&self) -> [u16; 3] {

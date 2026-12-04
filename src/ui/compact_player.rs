@@ -25,6 +25,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         Constraint::Length(5),
         Constraint::Length(5),
         Constraint::Length(10),
+        Constraint::Length(8),
         Constraint::Length(11),
     ])
     .split(rows[1]);
@@ -94,7 +95,12 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
             &format!(" ♪ {:>3}%", (app.config.volume * 100.0).round()),
             HitAction::Volume,
         ),
-        (cols[6], " Плеер ↗ ", HitAction::PlayerView),
+        (
+            cols[6],
+            &format!(" {:.2}x", app.config.playback_speed),
+            HitAction::Speed,
+        ),
+        (cols[7], " Плеер ↗ ", HitAction::PlayerView),
     ] {
         frame.render_widget(Paragraph::new(label).style(muted), rect);
         app.hitboxes.add(rect, action);

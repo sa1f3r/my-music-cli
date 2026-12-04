@@ -624,6 +624,88 @@ mod tests {
         assert!(app.visible_ids.contains(&also_downloaded.id));
     }
 
+    fn finish_scan(app: &mut App) {
+        while app.scanning {
+            let event = app
+                .library_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("library scan should finish");
+            app.apply_library_event(event);
+            app.reindex_library();
+        }
+    }
+
+    #[test]
+    fn refresh_key_picks_up_files_added_while_running() {
+        let fixture = TestLibrary::new();
+        let first = fixture.track("First.mp3");
+        let (mut app, _, _) = App::for_test(AppConfig::default());
+        app.roots = vec![fixture.0.clone()];
+        app.start_library_scan();
+        finish_scan(&mut app);
+        assert!(app.visible_ids.contains(&first.id));
+
+        let added = fixture.track("Added later.mp3");
+        assert!(!app.visible_ids.contains(&added.id));
+        crate::ui::input::handle_event(
+            &mut app,
+            crossterm::event::Event::Key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char('г'), // u on the Russian layout
+                crossterm::event::KeyModifiers::NONE,
+            )),
+        );
+        finish_scan(&mut app);
+        assert!(app.visible_ids.contains(&first.id));
+        assert!(app.visible_ids.contains(&added.id));
+    }
+
+    #[test]
+    fn d_downloads_the_playing_youtube_track_into_the_library_from_any_tab() {
+        use crate::core::queue::QueueSource;
+        use crate::core::stream::youtube::StreamRequest;
+        use crate::core::ytm::model::{YtmItem, track};
+        let fixture = TestLibrary::new();
+        let (mut app, _, _) = App::for_test(AppConfig::default());
+        app.roots = vec![fixture.0.clone()];
+        let (requests, received) = bounded(4);
+        app.stream_req_tx = requests;
+        let YtmItem::Track { item, .. } =
+            track("PlayingID01", "Song".into(), "Artist".into(), None, None, None)
+        else {
+            unreachable!()
+        };
+        let tid = crate::core::queue::ytm_track_id(&item.id);
+        app.queue
+            .replace(vec![(tid, QueueSource::Ytm(item.clone()))], 0, false);
+        app.snapshot.track_id = Some(tid);
+
+        // Without yt-dlp nothing is requested.
+        app.download_selected_yt();
+        assert!(received.try_recv().is_err());
+
+        app.ytm.capabilities.helper = true;
+        for tab in [SourceTab::Local, SourceTab::Radio, SourceTab::YouTube] {
+            app.switch_tab(tab);
+            app.download_selected_yt();
+            // Opening the radio tab also queues a station search; skip it.
+            let (got, dest_dir) = received
+                .try_iter()
+                .find_map(|request| match request {
+                    StreamRequest::YtDownload { item, dest_dir, .. } => Some((item, dest_dir)),
+                    _ => None,
+                })
+                .expect("expected a download request");
+            assert_eq!(got.id, item.id);
+            assert_eq!(dest_dir, fixture.0);
+        }
+
+        // Nothing from YouTube playing and not on the YouTube tab: nothing to download.
+        app.snapshot.track_id = None;
+        app.switch_tab(SourceTab::Local);
+        app.download_selected_yt();
+        assert!(received.try_recv().is_err());
+    }
+
     #[test]
     fn all_tracks_deduplication_does_not_hide_folder_playlist_copies() {
         let fixture = TestLibrary::new();

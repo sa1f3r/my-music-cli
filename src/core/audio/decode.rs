@@ -2,6 +2,7 @@ use crate::core::audio::{BLOCK_FRAMES, MAX_CHANNELS, PcmBlock};
 use crate::core::stream::http_source::RangeMediaSource;
 use crate::core::stream::icy::LiveIcySource;
 use crate::core::types::{Playable, SourceCapabilities, SourceFormatInfo, TrackId, TrackSource};
+use crate::core::audio::speed::{self, Wsola};
 use audioadapter_buffers::direct::SequentialSliceOfVecs;
 use crossbeam_channel::Sender;
 use rubato::{
@@ -52,7 +53,18 @@ pub struct TrackDecoder {
     resampler_in_buf: Vec<Vec<f32>>,
     resampler_out_buf: Vec<Vec<f32>>,
 
-    emitted_out_frames: u64,
+    // Playback speed state (see `speed.rs`). `varispeed` is the speed applied through the
+    // resampler (pitch follows), `stretch` keeps pitch while changing tempo.
+    varispeed: f64,
+    stretch: Option<Wsola>,
+    stretch_tempo: f32,
+    /// Fixed (speed, change_pitch) instead of the global setting; used by tests.
+    speed_override: Option<(f32, bool)>,
+
+    // Source frames decoded since `base_ms`; positions are derived from it minus what is still
+    // buffered, so speed changes never make the clock drift.
+    decoded_src_frames: u64,
+    last_end_ms: u64,
     base_ms: u64,
     first_block: bool,
     eof_reached: bool,
@@ -181,30 +193,7 @@ impl TrackDecoder {
 
         let out_ch = (out_channels as usize).clamp(1, MAX_CHANNELS);
 
-        let (resampler, resampler_in_chunk, resampler_in_buf, resampler_out_buf) = if src_rate
-            != out_rate
-        {
-            let chunk = 512usize;
-            let sinc_params = SincInterpolationParameters {
-                sinc_len: 128,
-                f_cutoff: 0.925,
-                interpolation: SincInterpolationType::Cubic,
-                oversampling_factor: 128,
-                window: WindowFunction::BlackmanHarris2,
-            };
-            let ratio = out_rate as f64 / src_rate as f64;
-            let r =
-                Async::<f32>::new_sinc(ratio, 1.0, &sinc_params, chunk, out_ch, FixedAsync::Input)
-                    .map_err(|e| format!("Ошибка создания ресемплера: {e}"))?;
-            let in_b = vec![vec![0.0f32; chunk]; out_ch];
-            let out_frames_max = r.output_frames_max();
-            let out_b = vec![vec![0.0f32; out_frames_max]; out_ch];
-            (Some(r), chunk, in_b, out_b)
-        } else {
-            (None, 0, Vec::new(), Vec::new())
-        };
-
-        Ok(Self {
+        let mut decoder = Self {
             track_id: playable.track_id,
             format,
             decoder,
@@ -224,15 +213,129 @@ impl TrackDecoder {
             decode_scratch: Vec::with_capacity(8192),
             src_queue: VecDeque::with_capacity(8192),
             out_queue: VecDeque::with_capacity(8192),
-            resampler,
-            resampler_in_chunk,
-            resampler_in_buf,
-            resampler_out_buf,
-            emitted_out_frames: 0,
+            resampler: None,
+            resampler_in_chunk: 0,
+            resampler_in_buf: Vec::new(),
+            resampler_out_buf: Vec::new(),
+            varispeed: 1.0,
+            stretch: None,
+            stretch_tempo: 1.0,
+            speed_override: None,
+            decoded_src_frames: 0,
+            last_end_ms: 0,
             base_ms: 0,
             first_block: true,
             eof_reached: false,
-        })
+        };
+        if src_rate != out_rate {
+            decoder.create_resampler()?;
+        }
+        decoder.apply_speed();
+        Ok(decoder)
+    }
+
+    fn base_ratio(&self) -> f64 {
+        self.out_rate as f64 / self.src_rate as f64
+    }
+
+    fn create_resampler(&mut self) -> Result<(), String> {
+        let chunk = 512usize;
+        let sinc_params = SincInterpolationParameters {
+            sinc_len: 128,
+            f_cutoff: 0.925,
+            interpolation: SincInterpolationType::Cubic,
+            oversampling_factor: 128,
+            window: WindowFunction::BlackmanHarris2,
+        };
+        let ch = self.out_channels;
+        // Headroom for varispeed: the ratio may move between base/MAX_SPEED and base/MIN_SPEED.
+        let max_relative = f64::from(speed::MAX_SPEED.max(1.0 / speed::MIN_SPEED)) + 0.05;
+        let mut r = Async::<f32>::new_sinc(
+            self.base_ratio(),
+            max_relative,
+            &sinc_params,
+            chunk,
+            ch,
+            FixedAsync::Input,
+        )
+        .map_err(|e| format!("Ошибка создания ресемплера: {e}"))?;
+        if (self.varispeed - 1.0).abs() > 1e-6 {
+            r.set_resample_ratio(self.base_ratio() / self.varispeed, false)
+                .map_err(|e| format!("Ошибка скорости ресемплера: {e}"))?;
+        }
+        self.resampler_in_buf = vec![vec![0.0f32; chunk]; ch];
+        self.resampler_out_buf = vec![vec![0.0f32; r.output_frames_max()]; ch];
+        self.resampler_in_chunk = chunk;
+        self.resampler = Some(r);
+        Ok(())
+    }
+
+    /// Picks up the global speed / pitch settings. Live radio always plays at 1.0x.
+    fn apply_speed(&mut self) {
+        let (global_speed, change_pitch) = self
+            .speed_override
+            .unwrap_or_else(|| (speed::speed(), speed::change_pitch()));
+        let wanted = if self.is_live { 1.0 } else { global_speed };
+        let (vari, tempo) = if change_pitch {
+            (wanted, 1.0)
+        } else {
+            (1.0, wanted)
+        };
+
+        let vari = f64::from(vari);
+        if (vari - self.varispeed).abs() > 1e-6 {
+            // No ramping: rubato 1.0.1 can index past its input buffer while ramping
+            // (panics in the sinc interpolator). Steps of 0.05x land on a chunk boundary.
+            let ramp = false;
+            self.varispeed = vari;
+            if self.resampler.is_none() {
+                if self.create_resampler().is_err() {
+                    self.varispeed = 1.0;
+                }
+            } else if let Some(r) = self.resampler.as_mut() {
+                let ratio = self.out_rate as f64 / self.src_rate as f64 / vari;
+                let _ = r.set_resample_ratio(ratio, ramp);
+            }
+        }
+
+        if (tempo - self.stretch_tempo).abs() > 1e-6 {
+            self.stretch_tempo = tempo;
+            let stretch = self
+                .stretch
+                .get_or_insert_with(|| Wsola::new(self.out_rate, self.out_channels));
+            stretch.set_tempo(tempo);
+        }
+    }
+
+    /// Track position of the first frame waiting in `out_queue`: everything decoded minus what
+    /// is still buffered in the queues, the resampler and the time-stretcher.
+    fn buffered_position_ms(&self) -> u64 {
+        let ch = self.out_channels as f64;
+        // Output-rate frames per source frame through the resampler.
+        let per_src = self.base_ratio() / self.varispeed;
+        let mut pending = self.src_queue.len() as f64 / ch;
+        if let Some(r) = self.resampler.as_ref() {
+            pending += r.output_delay() as f64 / per_src;
+        }
+        if let Some(stretch) = self.stretch.as_ref() {
+            pending += stretch.pending_input_frames() / per_src;
+        }
+        pending += self.out_queue.len() as f64 / ch * f64::from(self.stretch_tempo) / per_src;
+        let played = (self.decoded_src_frames as f64 - pending).max(0.0);
+        self.base_ms + (played * 1000.0 / self.src_rate as f64) as u64
+    }
+
+    /// Effective playback speed: source seconds played per output second.
+    fn effective_speed(&self) -> f64 {
+        self.varispeed * f64::from(self.stretch_tempo)
+    }
+
+    /// Hands samples in output rate to the time-stretcher (if any) or straight to the output.
+    fn emit_converted(&mut self, samples: impl IntoIterator<Item = f32>) {
+        match self.stretch.as_mut() {
+            Some(stretch) => stretch.push(samples, &mut self.out_queue),
+            None => self.out_queue.extend(samples),
+        }
     }
 
     pub fn capabilities(&self) -> SourceCapabilities {
@@ -273,14 +376,19 @@ impl TrackDecoder {
         if let Some(r) = self.resampler.as_mut() {
             r.reset();
         }
+        if let Some(stretch) = self.stretch.as_mut() {
+            stretch.reset();
+        }
         self.eof_reached = false;
-        self.emitted_out_frames = 0;
+        self.decoded_src_frames = 0;
+        self.last_end_ms = clamped_ms;
 
         self.base_ms = clamped_ms;
         Ok(self.base_ms)
     }
 
     pub fn next_block(&mut self, generation: u64) -> DecodeStep {
+        self.apply_speed();
         let needed_samples = BLOCK_FRAMES * self.out_channels;
 
         while self.out_queue.len() < needed_samples && !self.eof_reached {
@@ -289,6 +397,9 @@ impl TrackDecoder {
                 Ok(false) => {
                     self.eof_reached = true;
                     self.flush_resampler();
+                    if let Some(stretch) = self.stretch.as_mut() {
+                        stretch.finish(&mut self.out_queue);
+                    }
                     break;
                 }
                 Err(e) => return DecodeStep::Error(e),
@@ -306,11 +417,12 @@ impl TrackDecoder {
             return DecodeStep::Eof;
         }
 
-        let start_ms =
-            self.base_ms + (self.emitted_out_frames as u128 * 1000 / self.out_rate as u128) as u64;
-        self.emitted_out_frames += valid_frames as u64;
-        let end_ms =
-            self.base_ms + (self.emitted_out_frames as u128 * 1000 / self.out_rate as u128) as u64;
+        // Positions stay in source time, so progress, seeking and lyrics follow the track itself.
+        let start_ms = self.buffered_position_ms().max(self.last_end_ms);
+        let end_ms = start_ms
+            + (valid_frames as f64 * 1000.0 * self.effective_speed() / self.out_rate as f64)
+                as u64;
+        self.last_end_ms = end_ms;
 
         let mut block = PcmBlock {
             generation,
@@ -370,11 +482,8 @@ impl TrackDecoder {
             }
             decoded.copy_to_slice_interleaved(&mut self.decode_scratch[..total]);
 
-            let target = if self.resampler.is_some() {
-                &mut self.src_queue
-            } else {
-                &mut self.out_queue
-            };
+            self.decoded_src_frames += frames as u64;
+            let target = &mut self.src_queue;
 
             for f in 0..frames {
                 let base = f * in_ch;
@@ -408,9 +517,11 @@ impl TrackDecoder {
     }
 
     fn pump_resampler(&mut self) {
-        let Some(resampler) = self.resampler.as_mut() else {
+        if self.resampler.is_none() {
+            let samples = std::mem::take(&mut self.src_queue);
+            self.emit_converted(samples);
             return;
-        };
+        }
         let chunk = self.resampler_in_chunk;
         let ch = self.out_channels;
 
@@ -420,31 +531,41 @@ impl TrackDecoder {
                     self.resampler_in_buf[c][f] = self.src_queue.pop_front().unwrap_or(0.0);
                 }
             }
-            if let (Ok(in_adapter), Ok(mut out_adapter)) = (
-                SequentialSliceOfVecs::new(&self.resampler_in_buf, ch, chunk),
-                SequentialSliceOfVecs::new_mut(
-                    &mut self.resampler_out_buf,
-                    ch,
-                    resampler.output_frames_max(),
-                ),
-            ) {
-                if let Ok((_, out_frames)) =
-                    resampler.process_into_buffer(&in_adapter, &mut out_adapter, None)
-                {
-                    for f in 0..out_frames {
-                        for c in 0..ch {
-                            self.out_queue.push_back(self.resampler_out_buf[c][f]);
-                        }
-                    }
-                }
-            }
+            let out_frames = self.run_resampler();
+            self.emit_resampled(out_frames);
         }
     }
 
-    fn flush_resampler(&mut self) {
+    fn run_resampler(&mut self) -> usize {
+        let ch = self.out_channels;
+        let chunk = self.resampler_in_chunk;
         let Some(resampler) = self.resampler.as_mut() else {
-            return;
+            return 0;
         };
+        let max = resampler.output_frames_max();
+        match (
+            SequentialSliceOfVecs::new(&self.resampler_in_buf, ch, chunk),
+            SequentialSliceOfVecs::new_mut(&mut self.resampler_out_buf, ch, max),
+        ) {
+            (Ok(in_adapter), Ok(mut out_adapter)) => resampler
+                .process_into_buffer(&in_adapter, &mut out_adapter, None)
+                .map_or(0, |(_, frames)| frames),
+            _ => 0,
+        }
+    }
+
+    fn emit_resampled(&mut self, frames: usize) {
+        let out = std::mem::take(&mut self.resampler_out_buf);
+        self.emit_converted((0..frames).flat_map(|f| out.iter().map(move |c| c[f])));
+        self.resampler_out_buf = out;
+    }
+
+    fn flush_resampler(&mut self) {
+        if self.resampler.is_none() {
+            let samples = std::mem::take(&mut self.src_queue);
+            self.emit_converted(samples);
+            return;
+        }
         let ch = self.out_channels;
         let rem_frames = self.src_queue.len() / ch;
         if rem_frames == 0 {
@@ -459,26 +580,9 @@ impl TrackDecoder {
                 self.resampler_in_buf[c][f] = self.src_queue.pop_front().unwrap_or(0.0);
             }
         }
-        if let (Ok(in_adapter), Ok(mut out_adapter)) = (
-            SequentialSliceOfVecs::new(&self.resampler_in_buf, ch, chunk),
-            SequentialSliceOfVecs::new_mut(
-                &mut self.resampler_out_buf,
-                ch,
-                resampler.output_frames_max(),
-            ),
-        ) {
-            if let Ok((_, out_frames)) =
-                resampler.process_into_buffer(&in_adapter, &mut out_adapter, None)
-            {
-                let expected = ((rem_frames as f64) * (self.out_rate as f64 / self.src_rate as f64))
-                    .ceil() as usize;
-                for f in 0..out_frames.min(expected) {
-                    for c in 0..ch {
-                        self.out_queue.push_back(self.resampler_out_buf[c][f]);
-                    }
-                }
-            }
-        }
+        let out_frames = self.run_resampler();
+        let expected = (rem_frames as f64 * self.base_ratio() / self.varispeed).ceil() as usize;
+        self.emit_resampled(out_frames.min(expected));
     }
 }
 
@@ -487,6 +591,128 @@ mod tests {
     use super::*;
     use crate::core::library::{inspect_file, is_supported_audio};
     use std::collections::HashMap;
+
+    /// Two seconds of a 440 Hz sine, 44.1 kHz stereo 16-bit WAV.
+    fn sine_wav(dir: &std::path::Path) -> std::path::PathBuf {
+        let rate = 44_100u32;
+        let frames = rate * 2;
+        let size = frames * 4;
+        let mut wav = Vec::new();
+        wav.extend(b"RIFF");
+        wav.extend((36 + size).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend(1u16.to_le_bytes());
+        wav.extend(2u16.to_le_bytes());
+        wav.extend(rate.to_le_bytes());
+        wav.extend((rate * 4).to_le_bytes());
+        wav.extend(4u16.to_le_bytes());
+        wav.extend(16u16.to_le_bytes());
+        wav.extend(b"data");
+        wav.extend(size.to_le_bytes());
+        for i in 0..frames {
+            let s = ((std::f32::consts::TAU * 440.0 * i as f32 / rate as f32).sin() * 12_000.0)
+                as i16;
+            wav.extend(s.to_le_bytes());
+            wav.extend(s.to_le_bytes());
+        }
+        let path = dir.join(format!("sine-{}.wav", std::process::id()));
+        std::fs::write(&path, wav).unwrap();
+        path
+    }
+
+    #[test]
+    fn speed_changes_output_length_and_keeps_positions_in_track_time() {
+        let dir = std::env::temp_dir();
+        let path = sine_wav(&dir);
+        let playable = Playable {
+            track_id: 7,
+            source: TrackSource::Local(path.clone()),
+            title: "sine".into(),
+            artist: String::new(),
+            duration_ms: None,
+        };
+        for (speed, change_pitch) in [(1.0, true), (0.5, true), (2.0, true), (0.5, false), (1.5, false)]
+        {
+            for out_rate in [44_100, 48_000] {
+                let mut dec = TrackDecoder::open(&playable, out_rate, 2, None).unwrap();
+                dec.speed_override = Some((speed, change_pitch));
+                let (mut frames, mut last_end) = (0usize, 0u64);
+                let mut left: Vec<f32> = Vec::new();
+                loop {
+                    match dec.next_block(1) {
+                        DecodeStep::Block(b) => {
+                            frames += b.valid_frames;
+                            last_end = b.end_ms;
+                            left.extend(b.samples[..b.valid_frames * 2].iter().step_by(2));
+                        }
+                        DecodeStep::Eof => break,
+                        DecodeStep::Error(e) => panic!("{e}"),
+                    }
+                }
+                let secs = frames as f32 / out_rate as f32;
+                let expected = 2.0 / speed;
+                assert!(
+                    (secs - expected).abs() < 0.08,
+                    "speed {speed} pitch {change_pitch} @ {out_rate}: {secs}s vs {expected}s"
+                );
+                assert!(
+                    last_end.abs_diff(2000) < 60,
+                    "speed {speed} @ {out_rate}: track ends at {last_end} ms"
+                );
+                let body = &left[left.len() / 10..left.len() * 9 / 10];
+                let crossings = body.windows(2).filter(|w| (w[0] < 0.0) != (w[1] < 0.0)).count();
+                let hz = crossings as f32 / 2.0 / (body.len() as f32 / out_rate as f32);
+                let expected_hz = if change_pitch { 440.0 * speed } else { 440.0 };
+                assert!(
+                    (hz - expected_hz).abs() < expected_hz * 0.03,
+                    "speed {speed} pitch {change_pitch} @ {out_rate}: {hz} Hz vs {expected_hz}"
+                );
+            }
+        }
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn turning_the_speed_knob_while_playing_is_glitch_free() {
+        let dir = std::env::temp_dir().join(format!("knob-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = sine_wav(&dir);
+        let playable = Playable {
+            track_id: 8,
+            source: TrackSource::Local(path.clone()),
+            title: "sine".into(),
+            artist: String::new(),
+            duration_ms: None,
+        };
+        // Down to 0.5x and up to 2.0x in 0.05 steps, then the pitch toggle mid-way.
+        let mut steps: Vec<f32> = (0..=10).map(|i| 1.0 - i as f32 * 0.05).collect();
+        steps.extend((0..=30).map(|i| 0.5 + i as f32 * 0.05));
+        for out_rate in [44_100, 48_000, 96_000] {
+            for change_pitch in [true, false] {
+                let mut dec = TrackDecoder::open(&playable, out_rate, 2, None).unwrap();
+                let mut last_end = 0;
+                let mut blocks = 0usize;
+                loop {
+                    let speed = steps[(blocks / 4).min(steps.len() - 1)];
+                    let pitch = if blocks > 60 { !change_pitch } else { change_pitch };
+                    dec.speed_override = Some((speed, pitch));
+                    match dec.next_block(1) {
+                        DecodeStep::Block(b) => {
+                            assert!(b.end_ms >= last_end);
+                            assert!(b.samples.iter().all(|s| s.is_finite() && s.abs() < 1.5));
+                            last_end = b.end_ms;
+                            blocks += 1;
+                        }
+                        DecodeStep::Eof => break,
+                        DecodeStep::Error(e) => panic!("{e}"),
+                    }
+                }
+                assert!(last_end.abs_diff(2000) < 80, "ends at {last_end} ms");
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn decode_and_seek_real_library_tracks() {

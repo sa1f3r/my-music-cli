@@ -245,6 +245,8 @@ fn draw_help_overlay(frame: &mut Frame, area: Rect, tab: SourceTab) {
         Line::from("  ← / →             перемотка −10с / +10с (или клик по полосе)"),
         Line::from("  n / p             следующий / предыдущий трек"),
         Line::from("  - / +  ([ / ])    громкость −5% / +5%"),
+        Line::from("  x / c             скорость −0.05x / +0.05x (shift — сброс 1.0x)"),
+        Line::from("  u                 обновить список треков (новые файлы в папке)"),
         Line::from("  ↑ / ↓  (j / k)    навигация по списку (и колесо мыши)"),
         Line::from("  / или .           поиск (esc — выход)"),
         Line::from("  s / shift+s       сменить сортировку / направление"),
@@ -253,7 +255,7 @@ fn draw_help_overlay(frame: &mut Frame, area: Rect, tab: SourceTab) {
         Line::from("  клик по «вид»     сменить вид плеера"),
         Line::from("  v / g / e         обложка · ASCII/Pixel/HD · визуализатор"),
         Line::from("  h / р              руки в Zen с обложкой по центру"),
-        Line::from("  d / b / i         скачать с youtube / ★ радио / установить yt-dlp"),
+        Line::from("  d / b / i         скачать играющий трек youtube / ★ радио / yt-dlp"),
         #[cfg(windows)]
         Line::from("  o                 настройки (выбор ЦАП / WASAPI Shared & Exclusive)"),
         #[cfg(not(windows))]

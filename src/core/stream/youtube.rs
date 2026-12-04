@@ -551,7 +551,9 @@ fn yt_download(
         return Err(format!("{YT_DLP_BIN_NAME} не найден"));
     };
     let _ = std::fs::create_dir_all(dest_dir);
-    let template = dest_dir.join("%(uploader)s - %(title)s.%(ext)s");
+    // YouTube Music tracks carry artist/track tags; uploader/title cover plain videos
+    // (and avoid "Artist - Topic" channel names in file names).
+    let template = dest_dir.join("%(artist,uploader)s - %(track,title)s.%(ext)s");
     let tpl_str = template.to_string_lossy().to_string();
     if !valid_video_id(&item.id) {
         return Err("Некорректный ID YouTube".into());

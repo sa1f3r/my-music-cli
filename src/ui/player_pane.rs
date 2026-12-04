@@ -151,7 +151,7 @@ fn draw_controls(frame: &mut Frame, app: &mut App, btn_area: Rect, aux_area: Rec
 const AUX_GAP: u16 = 2;
 
 pub fn aux_controls_width(icons: &ControlIcons) -> u16 {
-    icons.aux_widths().into_iter().sum::<u16>() + 2 * AUX_GAP
+    icons.aux_widths().into_iter().sum::<u16>() + icons.speed_width() + 3 * AUX_GAP
 }
 
 pub fn draw_aux_controls(frame: &mut Frame, app: &mut App, aux_area: Rect, icons: &ControlIcons) {
@@ -172,6 +172,8 @@ pub fn draw_aux_controls(frame: &mut Frame, app: &mut App, aux_area: Rect, icons
             Constraint::Length(rep_w),
             Constraint::Length(AUX_GAP),
             Constraint::Length(vol_w),
+            Constraint::Length(AUX_GAP),
+            Constraint::Length(icons.speed_width()),
             Constraint::Min(0),
         ])
         .split(aux_area);
@@ -179,6 +181,7 @@ pub fn draw_aux_controls(frame: &mut Frame, app: &mut App, aux_area: Rect, icons
     app.hitboxes.add(aux[1], HitAction::Shuffle);
     app.hitboxes.add(aux[3], HitAction::Repeat);
     app.hitboxes.add(aux[5], HitAction::Volume);
+    app.hitboxes.add(aux[7], HitAction::Speed);
 
     let dim = Style::default().fg(Color::Rgb(85, 92, 108));
     let active = Style::default()
@@ -209,6 +212,13 @@ pub fn draw_aux_controls(frame: &mut Frame, app: &mut App, aux_area: Rect, icons
             .style(Style::default().fg(Color::Rgb(150, 160, 178)))
             .alignment(Alignment::Center),
         aux[5],
+    );
+    let speed = app.config.playback_speed;
+    frame.render_widget(
+        Paragraph::new(icons.speed(speed))
+            .style(if (speed - 1.0).abs() < 0.001 { dim } else { active })
+            .alignment(Alignment::Center),
+        aux[7],
     );
 }
 

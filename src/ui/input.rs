@@ -1,5 +1,6 @@
 use crate::app::App;
 use crate::app::local::LocalView;
+use crate::core::audio::speed::SPEED_STEP;
 use crate::core::types::{PlayerView, SourceTab};
 use crate::core::ytm::model::BrowseTarget;
 use crate::ui::hitboxes::HitAction;
@@ -101,6 +102,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
                 KeyCode::Char('m' | 'M') => Some(SettingsAction::OutputMode),
                 KeyCode::Char('i' | 'I') => Some(SettingsAction::InstallHelper),
                 KeyCode::Char('a' | 'A') => Some(SettingsAction::Icons),
+                KeyCode::Char('t' | 'T') => Some(SettingsAction::SpeedPitch),
                 KeyCode::Enter => Some(settings::focused(app)),
                 _ => None,
             };
@@ -278,6 +280,10 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('p') | KeyCode::Char('P') => app.prev_track(),
         KeyCode::Char('+' | '=' | ']' | '}') => app.adjust_volume(0.05),
         KeyCode::Char('-' | '[' | '{') => app.adjust_volume(-0.05),
+        KeyCode::Char('x') => app.adjust_speed(-SPEED_STEP),
+        KeyCode::Char('c') => app.adjust_speed(SPEED_STEP),
+        KeyCode::Char('X' | 'C') => app.set_speed(1.0),
+        KeyCode::Char('u' | 'U') => app.refresh_local_library(),
         KeyCode::Char('z') | KeyCode::Char('Z') => app.toggle_shuffle(),
         KeyCode::Char('r') | KeyCode::Char('R') => app.cycle_repeat(),
         KeyCode::Char('v') | KeyCode::Char('V') => app.cycle_cover_mode(),
@@ -346,6 +352,7 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) {
     if scroll != 0 {
         match target.action {
             HitAction::Volume => app.adjust_volume(-0.05 * scroll as f32),
+            HitAction::Speed => app.adjust_speed(-SPEED_STEP * scroll as f32),
             HitAction::TrackList => app.move_active_list(scroll * 3),
             HitAction::YtmCard(..) => app.ytm_move_grid(0, scroll),
             _ => {}
@@ -403,6 +410,7 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) {
                 app.hitboxes.invalidate();
             }
             HitAction::Sort => app.cycle_sort(false),
+            HitAction::Speed => app.set_speed(1.0),
             HitAction::TrackList => app.click_active_list_row(usize::from(point.y - target.rect.y)),
             HitAction::Volume if app.showing_ytm() => {
                 let fraction = f32::from(point.x - target.rect.x)
@@ -522,6 +530,83 @@ mod tests {
                 assert!(!app.show_help && !app.show_settings && !app.search_focused);
             }
         }
+    }
+
+    fn scroll(app: &mut App, action: HitAction, kind: MouseEventKind) {
+        let rect = app.hitboxes.target(&action).unwrap().rect;
+        handle_event(
+            app,
+            Event::Mouse(MouseEvent {
+                column: rect.x,
+                row: rect.y,
+                kind,
+                modifiers: KeyModifiers::NONE,
+            }),
+        );
+    }
+
+    #[test]
+    fn speed_knob_works_like_volume_with_wheel_keys_and_reset() {
+        use crate::core::audio::speed;
+        let (mut app, _commands, _events) = App::for_test(AppConfig::default());
+        assert_eq!(app.config.playback_speed, 1.0);
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(screen.contains("» 1.00x"));
+
+        scroll(&mut app, HitAction::Speed, MouseEventKind::ScrollUp);
+        assert_eq!(app.config.playback_speed, 1.05);
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        for _ in 0..3 {
+            scroll(&mut app, HitAction::Speed, MouseEventKind::ScrollDown);
+            terminal
+                .draw(|frame| crate::ui::draw(frame, &mut app))
+                .unwrap();
+        }
+        assert_eq!(app.config.playback_speed, 0.9);
+        // The wheel over anything else (here: the volume) leaves the speed alone.
+        scroll(&mut app, HitAction::Volume, MouseEventKind::ScrollUp);
+        assert_eq!(app.config.playback_speed, 0.9);
+        assert_eq!(speed::speed(), 0.9);
+
+        press(&mut app, KeyCode::Char('ч')); // x on the Russian layout
+        assert_eq!(app.config.playback_speed, 0.85);
+        press(&mut app, KeyCode::Char('c'));
+        press(&mut app, KeyCode::Char('c'));
+        assert_eq!(app.config.playback_speed, 0.95);
+        for _ in 0..40 {
+            press(&mut app, KeyCode::Char('x'));
+        }
+        assert_eq!(app.config.playback_speed, speed::MIN_SPEED);
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        click(&mut app, HitAction::Speed);
+        assert_eq!(app.config.playback_speed, 1.0);
+        press(&mut app, KeyCode::Char('c'));
+        handle_event(
+            &mut app,
+            Event::Key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT)),
+        );
+        assert_eq!(app.config.playback_speed, 1.0);
+
+        assert!(app.config.speed_changes_pitch && speed::change_pitch());
+        press(&mut app, KeyCode::Char('o'));
+        press(&mut app, KeyCode::Char('t'));
+        assert!(!app.config.speed_changes_pitch && !speed::change_pitch());
+        press(&mut app, KeyCode::Char('t'));
+        assert!(app.config.speed_changes_pitch);
     }
 
     #[test]

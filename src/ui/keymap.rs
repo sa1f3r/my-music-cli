@@ -28,7 +28,9 @@ pub fn command_key(key: KeyEvent) -> Option<KeyCode> {
                 | KeyCode::PageDown
                 | KeyCode::Home
                 | KeyCode::End
-                | KeyCode::Char('j' | 'J' | 'k' | 'K' | '+' | '=' | ']' | '}' | '-' | '[' | '{')
+                | KeyCode::Char(
+                    'j' | 'J' | 'k' | 'K' | '+' | '=' | ']' | '}' | '-' | '[' | '{' | 'x' | 'c'
+                )
         )
         || (!shifted && matches!(code, KeyCode::Left | KeyCode::Right))
     {
