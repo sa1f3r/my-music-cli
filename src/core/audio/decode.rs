@@ -374,7 +374,10 @@ impl TrackDecoder {
         self.src_queue.clear();
         self.out_queue.clear();
         if let Some(r) = self.resampler.as_mut() {
+            // reset() also puts the ratio back to the base rate; restore the playback speed.
             r.reset();
+            let ratio = self.out_rate as f64 / self.src_rate as f64 / self.varispeed;
+            let _ = r.set_resample_ratio(ratio, false);
         }
         if let Some(stretch) = self.stretch.as_mut() {
             stretch.reset();
@@ -671,6 +674,56 @@ mod tests {
             }
         }
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn speed_survives_seeking() {
+        let dir = std::env::temp_dir().join(format!("seek-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = sine_wav(&dir);
+        let playable = Playable {
+            track_id: 9,
+            source: TrackSource::Local(path.clone()),
+            title: "sine".into(),
+            artist: String::new(),
+            duration_ms: None,
+        };
+        for out_rate in [44_100, 48_000] {
+            for change_pitch in [true, false] {
+                let mut dec = TrackDecoder::open(&playable, out_rate, 2, None).unwrap();
+                dec.speed_override = Some((0.5, change_pitch));
+                for _ in 0..8 {
+                    let _ = dec.next_block(1);
+                }
+                dec.seek_ms(500).unwrap();
+                let (mut frames, mut left) = (0usize, Vec::<f32>::new());
+                loop {
+                    match dec.next_block(2) {
+                        DecodeStep::Block(b) => {
+                            frames += b.valid_frames;
+                            left.extend(b.samples[..b.valid_frames * 2].iter().step_by(2));
+                        }
+                        DecodeStep::Eof => break,
+                        DecodeStep::Error(e) => panic!("{e}"),
+                    }
+                }
+                // 1.5 s of track left at 0.5x → 3 s of audio.
+                let secs = frames as f32 / out_rate as f32;
+                assert!(
+                    (secs - 3.0).abs() < 0.1,
+                    "pitch {change_pitch} @ {out_rate}: {secs}s after seek"
+                );
+                let body = &left[left.len() / 10..left.len() * 9 / 10];
+                let crossings = body.windows(2).filter(|w| (w[0] < 0.0) != (w[1] < 0.0)).count();
+                let hz = crossings as f32 / 2.0 / (body.len() as f32 / out_rate as f32);
+                let expected = if change_pitch { 220.0 } else { 440.0 };
+                assert!(
+                    (hz - expected).abs() < expected * 0.03,
+                    "pitch {change_pitch} @ {out_rate}: {hz} Hz after seek"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

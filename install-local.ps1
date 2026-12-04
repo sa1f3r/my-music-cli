@@ -2,11 +2,12 @@
 # The first run keeps the previously installed binary as music.original.exe.
 # Usage (from the repo folder): .\install-local.ps1
 
-$ErrorActionPreference = "Stop"
 $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
 
+# cargo prints progress to stderr; Windows PowerShell would treat that as an error under "Stop".
 cargo build --release --locked
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+$ErrorActionPreference = "Stop"
 
 $BinDir = Join-Path $env:LOCALAPPDATA "music-cli"
 $ExePath = Join-Path $BinDir "music.exe"
