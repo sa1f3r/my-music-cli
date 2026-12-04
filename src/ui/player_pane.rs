@@ -225,8 +225,8 @@ pub fn draw_aux_controls(frame: &mut Frame, app: &mut App, aux_area: Rect, icons
 fn draw_progress(frame: &mut Frame, app: &mut App, area: Rect) {
     let pos_ms = app.snapshot.position_ms;
     let dur_ms = app.snapshot.duration_ms.unwrap_or(0);
-    let left_txt = format!("{} ", format_time_ms(pos_ms));
-    let right_txt = format!(" {}", format_time_ms(dur_ms));
+    let left_txt = format!("{} ", format_time_ms(app.shown_ms(pos_ms)));
+    let right_txt = format!(" {}", format_time_ms(app.shown_ms(dur_ms)));
 
     let lw = cells(&left_txt);
     let rw = cells(&right_txt);

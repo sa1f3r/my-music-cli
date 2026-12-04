@@ -110,11 +110,11 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     let time = if let Some(duration) = duration {
         format!(
             "{} / {}",
-            format_time_ms(app.snapshot.position_ms),
-            format_time_ms(duration)
+            format_time_ms(app.shown_ms(app.snapshot.position_ms)),
+            format_time_ms(app.shown_ms(duration))
         )
     } else if app.snapshot.track_id.is_some() {
-        format_time_ms(app.snapshot.position_ms)
+        format_time_ms(app.shown_ms(app.snapshot.position_ms))
     } else {
         "–:––".into()
     };

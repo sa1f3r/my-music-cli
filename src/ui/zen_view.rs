@@ -602,7 +602,11 @@ fn draw_zen_transport(frame: &mut Frame, app: &mut App, area: Rect) {
     };
     let pos_ms = app.snapshot.position_ms;
     let dur_ms = app.snapshot.duration_ms.unwrap_or(0);
-    let time_str = format!(" {} / {}  ", format_time_ms(pos_ms), format_time_ms(dur_ms));
+    let time_str = format!(
+        " {} / {}  ",
+        format_time_ms(app.shown_ms(pos_ms)),
+        format_time_ms(app.shown_ms(dur_ms))
+    );
 
     let aux_w = aux_controls_width(&icons) + 2;
     let aux_w = if area.width >= aux_w + 22 { aux_w } else { 0 };

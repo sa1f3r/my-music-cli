@@ -610,6 +610,42 @@ mod tests {
     }
 
     #[test]
+    fn clocks_show_listening_time_at_the_current_speed() {
+        let (mut app, _commands, _events) = App::for_test(AppConfig::default());
+        app.snapshot.position_ms = 60_000;
+        app.snapshot.duration_ms = Some(180_000);
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let mut screen = |app: &mut App| -> String {
+            terminal
+                .draw(|frame| crate::ui::draw(frame, app))
+                .unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect()
+        };
+        let normal = screen(&mut app);
+        assert!(normal.contains("1:00") && normal.contains("3:00"));
+
+        app.set_speed(0.75); // 3:00 of track lasts 4:00
+        let slowed = screen(&mut app);
+        assert!(slowed.contains("1:20") && slowed.contains("4:00"), "{slowed}");
+
+        app.set_speed(1.5);
+        let fast = screen(&mut app);
+        assert!(fast.contains("0:40") && fast.contains("2:00"));
+
+        for view in [PlayerView::CoverLyrics, PlayerView::SideLyrics] {
+            app.view_mode = view;
+            let zen = screen(&mut app);
+            assert!(zen.contains("0:40 / 2:00"), "{view:?}");
+        }
+    }
+
+    #[test]
     fn escape_closes_the_top_layer_and_returns_each_zen_view_directly_to_split() {
         let (mut app, _commands, _events) = App::for_test(AppConfig::default());
         for view in [

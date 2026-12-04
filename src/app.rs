@@ -603,6 +603,16 @@ impl App {
         self.persist_config();
     }
 
+    /// Track time → listening time at the current speed, for the clocks in the player
+    /// (a 3:00 track at 0.75x lasts 4:00). Radio always plays at 1.0x.
+    pub fn shown_ms(&self, track_ms: u64) -> u64 {
+        if self.playing_live_stream() {
+            return track_ms;
+        }
+        (track_ms as f64 / f64::from(speed::clamp_speed(self.config.playback_speed))).round()
+            as u64
+    }
+
     fn playing_live_stream(&self) -> bool {
         self.current_track()
             .is_some_and(|t| matches!(t.source, TrackSource::LiveStream { .. }))
