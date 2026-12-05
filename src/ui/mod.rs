@@ -7,6 +7,7 @@ pub mod input;
 pub mod keymap;
 pub mod list_pane;
 pub mod player_pane;
+pub mod scope;
 pub mod settings;
 pub mod terminal_graphics;
 pub mod text_input;

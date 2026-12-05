@@ -78,7 +78,7 @@ fn draw_centered_cover(frame: &mut Frame, app: &mut App, area: Rect) {
     let aspect = f32::from(cell_w) / f32::from(cell_h);
     let padding = layout.side_padding() + 2;
     let mut cover = layout.cover;
-    if layout.perimeter.is_none() {
+    if layout.perimeter.is_none() && layout.ring.is_none() {
         // The cover is already square inside a full-width canvas. Keep only the
         // center of that canvas so the native raster can't cover the hands.
         // Leave extra space in the canvas for the text-mode Disc's orbit rays.

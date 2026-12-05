@@ -455,6 +455,12 @@ pub enum VisualizerMode {
     Bars,
     #[serde(alias = "Orbit")]
     Perimeter,
+    /// Oscilloscope with phosphor afterglow under the cover.
+    Scope,
+    /// Stereo Lissajous figure (goniometer) under the cover.
+    Vectorscope,
+    /// Closed waveform ring around the cover.
+    RingWave,
     Off,
 }
 
@@ -462,7 +468,10 @@ impl VisualizerMode {
     pub fn next(self) -> Self {
         match self {
             Self::Perimeter => Self::Bars,
-            Self::Bars => Self::Off,
+            Self::Bars => Self::Scope,
+            Self::Scope => Self::Vectorscope,
+            Self::Vectorscope => Self::RingWave,
+            Self::RingWave => Self::Off,
             Self::Off => Self::Perimeter,
         }
     }
@@ -471,6 +480,9 @@ impl VisualizerMode {
         match self {
             Self::Bars => "Столбики",
             Self::Perimeter => "Вокруг обложки",
+            Self::Scope => "Осциллограф",
+            Self::Vectorscope => "Вектороскоп",
+            Self::RingWave => "Кольцо-волна",
             Self::Off => "Выкл",
         }
     }

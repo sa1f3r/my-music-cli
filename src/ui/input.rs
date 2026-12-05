@@ -509,7 +509,15 @@ mod tests {
         press(&mut app, KeyCode::Char('E'));
         assert_eq!(app.config.visualizer_mode, VisualizerMode::Bars);
         press(&mut app, KeyCode::Char('У'));
-        assert_eq!(app.config.visualizer_mode, VisualizerMode::Off);
+        assert_eq!(app.config.visualizer_mode, VisualizerMode::Scope);
+        for expected in [
+            VisualizerMode::Vectorscope,
+            VisualizerMode::RingWave,
+            VisualizerMode::Off,
+        ] {
+            press(&mut app, KeyCode::Char('e'));
+            assert_eq!(app.config.visualizer_mode, expected);
+        }
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal
             .draw(|frame| crate::ui::draw(frame, &mut app))
@@ -625,9 +633,7 @@ mod tests {
         app.snapshot.duration_ms = Some(180_000);
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
         let mut screen = |app: &mut App| -> String {
-            terminal
-                .draw(|frame| crate::ui::draw(frame, app))
-                .unwrap();
+            terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
             terminal
                 .backend()
                 .buffer()
@@ -641,7 +647,10 @@ mod tests {
 
         app.set_speed(0.75); // 3:00 of track lasts 4:00
         let slowed = screen(&mut app);
-        assert!(slowed.contains("1:20") && slowed.contains("4:00"), "{slowed}");
+        assert!(
+            slowed.contains("1:20") && slowed.contains("4:00"),
+            "{slowed}"
+        );
 
         app.set_speed(1.5);
         let fast = screen(&mut app);

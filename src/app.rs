@@ -63,6 +63,8 @@ pub struct App {
     pub audio: AudioEngine,
     pub snapshot: PlaybackSnapshot,
     pub analyzer: AudioAnalyzer,
+    /// Afterglow of the waveform visualizers between frames.
+    pub vis_glow: crate::ui::scope::DotGlow,
     pub cover: CoverRenderer,
     pub graphics: crate::ui::terminal_graphics::GraphicsManager,
     pub art_req_tx: Sender<ArtRequest>,
@@ -188,6 +190,7 @@ impl App {
             audio,
             snapshot,
             analyzer,
+            vis_glow: Default::default(),
             cover: CoverRenderer::new(),
             graphics: Default::default(),
             art_req_tx,
@@ -623,8 +626,7 @@ impl App {
         if self.playing_live_stream() {
             return track_ms;
         }
-        (track_ms as f64 / f64::from(speed::clamp_speed(self.config.playback_speed))).round()
-            as u64
+        (track_ms as f64 / f64::from(speed::clamp_speed(self.config.playback_speed))).round() as u64
     }
 
     fn playing_live_stream(&self) -> bool {
@@ -896,7 +898,9 @@ impl App {
             return;
         };
         if self.config.download_mp3 && !self.ytm.capabilities.lame {
-            self.set_status("Для mp3 нужен LAME: Настройки (O) → L, или переключи формат на opus (F)");
+            self.set_status(
+                "Для mp3 нужен LAME: Настройки (O) → L, или переключи формат на opus (F)",
+            );
             return;
         }
         self.set_status(format!("Скачиваю «{}» в {}...", item.title, dest.display()));
@@ -924,7 +928,11 @@ impl App {
             return;
         }
         self.ytm.lame_error = None;
-        if self.stream_req_tx.try_send(StreamRequest::InstallLame).is_ok() {
+        if self
+            .stream_req_tx
+            .try_send(StreamRequest::InstallLame)
+            .is_ok()
+        {
             self.ytm.lame_installing = true;
             self.hitboxes.invalidate();
             self.set_status("Скачиваю mp3-кодировщик LAME с GitHub…");

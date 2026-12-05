@@ -8,6 +8,11 @@ use std::sync::Arc;
 pub const FFT_SIZE: usize = 2048;
 pub const NUM_BANDS: usize = 32;
 pub const WAVE_POINTS: usize = 128;
+/// Triggered oscilloscope trace: 1024 mono samples decimated by 4.
+pub const SCOPE_POINTS: usize = 256;
+const SCOPE_SPAN: usize = SCOPE_POINTS * 4;
+/// Latest stereo samples for the vectorscope (Lissajous figure).
+pub const XY_POINTS: usize = 512;
 
 #[derive(Debug, Clone)]
 pub struct AnalysisFrame {
@@ -16,6 +21,11 @@ pub struct AnalysisFrame {
     pub bass: f32,
     pub energy: f32,
     pub wave: [(f32, f32); WAVE_POINTS], // (min, max) per column for Braille rendering
+    /// Auto-gained mono waveform in -1..1, started on a rising zero crossing
+    /// so periodic sounds stand still on screen.
+    pub scope: [f32; SCOPE_POINTS],
+    /// Auto-gained (left, right) samples in -1..1, oldest first.
+    pub xy: [(f32, f32); XY_POINTS],
 }
 
 impl Default for AnalysisFrame {
@@ -26,6 +36,8 @@ impl Default for AnalysisFrame {
             bass: 0.0,
             energy: 0.0,
             wave: [(0.0, 0.0); WAVE_POINTS],
+            scope: [0.0; SCOPE_POINTS],
+            xy: [(0.0, 0.0); XY_POINTS],
         }
     }
 }
@@ -45,6 +57,9 @@ pub struct AudioAnalyzer {
     band_ranges: [(usize, usize); NUM_BANDS],
     frame: AnalysisFrame,
     bass_avg: f32,
+    /// Slow peak follower driving the oscilloscope auto-gain.
+    wave_env: f32,
+    xy_env: f32,
 }
 
 impl AudioAnalyzer {
@@ -76,6 +91,8 @@ impl AudioAnalyzer {
             band_ranges,
             frame: AnalysisFrame::default(),
             bass_avg: 0.05,
+            wave_env: 0.0,
+            xy_env: 0.0,
         }
     }
 
@@ -107,6 +124,13 @@ impl AudioAnalyzer {
             for w in &mut self.frame.wave {
                 w.0 *= decay;
                 w.1 *= decay;
+            }
+            for s in &mut self.frame.scope {
+                *s *= decay;
+            }
+            for p in &mut self.frame.xy {
+                p.0 *= decay;
+                p.1 *= decay;
             }
             return &self.frame;
         }
@@ -199,7 +223,70 @@ impl AudioAnalyzer {
             self.frame.wave[c] = (mn.clamp(-1.0, 1.0), mx.clamp(-1.0, 1.0));
         }
 
+        self.update_scope(dt_secs);
         &self.frame
+    }
+
+    /// Sample `age` positions back from the newest one (0 = newest).
+    fn sample(&self, age: usize) -> (f32, f32) {
+        let idx = (self.write_pos + FFT_SIZE - 1 - age) % FFT_SIZE;
+        (self.ring_l[idx], self.ring_r[idx])
+    }
+
+    fn update_scope(&mut self, dt_secs: f32) {
+        // Auto-gain: follow the recent peaks so quiet tracks still fill the
+        // scopes: the mono trace and the stereo pair each get their own gain.
+        let (mut peak_mono, mut peak_lr) = (0.0f32, 0.0f32);
+        for age in 0..SCOPE_SPAN.max(XY_POINTS) {
+            let (l, r) = self.sample(age);
+            peak_mono = peak_mono.max(((l + r) * 0.5).abs());
+            peak_lr = peak_lr.max(l.abs()).max(r.abs());
+        }
+        let release = 1.0 - (-dt_secs / 0.8).exp();
+        let follow = |env: &mut f32, peak: f32| {
+            if peak > *env {
+                *env = peak;
+            } else {
+                *env += (peak - *env) * release;
+            }
+            (0.9 / env.max(0.02)).min(12.0)
+        };
+        let gain = follow(&mut self.wave_env, peak_mono);
+        let gain_lr = follow(&mut self.xy_env, peak_lr);
+
+        // Trigger: the newest rising zero crossing (of a lightly smoothed mono
+        // signal) that still leaves a full window after it.
+        let mono = |this: &Self, age: usize| {
+            let (l, r) = this.sample(age);
+            (l + r) * 0.5
+        };
+        let search = FFT_SIZE - SCOPE_SPAN - 8;
+        let mut start_age = SCOPE_SPAN - 1;
+        let mut prev = mono(self, start_age);
+        for age in SCOPE_SPAN..SCOPE_SPAN + search {
+            let cur = (0..4).map(|k| mono(self, age + k)).sum::<f32>() * 0.25;
+            // Walking back in time: `cur` is older than `prev`.
+            if cur < 0.0 && prev >= 0.0 && (prev - cur) * gain > 0.01 {
+                start_age = age - 1;
+                break;
+            }
+            prev = cur;
+        }
+
+        let scope: [f32; SCOPE_POINTS] = std::array::from_fn(|i| {
+            let base = start_age - i * 4;
+            let sum: f32 = (0..4).map(|k| mono(self, base - k)).sum();
+            (sum * 0.25 * gain).clamp(-1.0, 1.0)
+        });
+        let xy: [(f32, f32); XY_POINTS] = std::array::from_fn(|i| {
+            let (l, r) = self.sample(XY_POINTS - 1 - i);
+            (
+                (l * gain_lr).clamp(-1.0, 1.0),
+                (r * gain_lr).clamp(-1.0, 1.0),
+            )
+        });
+        self.frame.scope = scope;
+        self.frame.xy = xy;
     }
 
     #[cfg(test)]
@@ -243,6 +330,37 @@ mod tests {
     use super::*;
     use ringbuf::HeapRb;
     use ringbuf::traits::{Producer, Split};
+
+    #[test]
+    fn scope_triggers_on_a_rising_crossing_and_auto_gains_quiet_input() {
+        let rb = HeapRb::<(f32, f32)>::new(8192);
+        let (mut prod, cons) = rb.split();
+        let sr = 48_000u32;
+        let mut analyzer = AudioAnalyzer::new(cons, sr);
+        let mut first: Option<[f32; SCOPE_POINTS]> = None;
+        for offset in [0usize, 37, 101] {
+            for i in 0..FFT_SIZE {
+                let t = (i + offset) as f32 / sr as f32;
+                let s = (2.0 * PI * 440.0 * t).sin() * 0.1;
+                let _ = prod.try_push((s, s * 0.5));
+            }
+            let frame = analyzer.update(0.03, true);
+            let peak = frame.scope.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+            assert!((0.8..=1.0).contains(&peak), "auto-gain peak {peak}");
+            assert!(frame.scope[0].abs() < 0.3, "starts near zero");
+            assert!(frame.scope[3] > frame.scope[0], "starts rising");
+            assert!(frame.xy.iter().all(|(l, r)| (r - l * 0.5).abs() < 1e-4));
+            let lr_peak = frame.xy.iter().fold(0.0f32, |m, p| m.max(p.0.abs()));
+            assert!((0.8..=1.0).contains(&lr_peak), "stereo gain {lr_peak}");
+            // Shifting the input in time must not move the trace on screen.
+            let first = *first.get_or_insert(frame.scope);
+            let drift = first
+                .iter()
+                .zip(&frame.scope)
+                .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+            assert!(drift < 0.1, "trace moved by {drift} at offset {offset}");
+        }
+    }
 
     #[test]
     fn fft_detects_60hz_bass_and_1khz_band() {

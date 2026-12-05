@@ -5,6 +5,7 @@ use crate::core::types::{CoverMode, VisualizerMode};
 use crate::ui::art_widget::{AsciiFrameWidget, FullscreenTowersWidget, lerp_rgb};
 use crate::ui::hitboxes::HitAction;
 use crate::ui::icons::{cells, fit_cells};
+use crate::ui::scope;
 use crate::ui::terminal_graphics::{PlacementRequest, RasterSource, Surface};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -17,12 +18,15 @@ pub struct CoverLayout {
     pub cover: Rect,
     pub towers: Rect,
     pub perimeter: Option<SquarePerimeter>,
+    /// Margin around the cover for the waveform ring.
+    pub ring: Option<SquarePerimeter>,
 }
 
 impl CoverLayout {
     pub fn side_padding(&self) -> u16 {
         self.perimeter
             .as_ref()
+            .or(self.ring.as_ref())
             .map_or(0, |perimeter| perimeter.depth * 2)
     }
 }
@@ -31,6 +35,18 @@ impl CoverLayout {
 pub struct SquarePerimeter {
     cover: Rect,
     depth: u16,
+}
+
+impl SquarePerimeter {
+    /// The cover plus its margin: `depth` rows above and below, twice as many columns aside.
+    fn outer(&self) -> Rect {
+        Rect::new(
+            self.cover.x.saturating_sub(self.depth * 2),
+            self.cover.y.saturating_sub(self.depth),
+            self.cover.width + self.depth * 4,
+            self.cover.height + self.depth * 2,
+        )
+    }
 }
 
 #[derive(Debug)]
@@ -141,9 +157,12 @@ fn cover_layout(area: Rect, visualizer: VisualizerMode) -> CoverLayout {
         cover: area,
         towers: Rect::ZERO,
         perimeter: None,
+        ring: None,
     };
     match visualizer {
-        VisualizerMode::Perimeter if area.height.min(area.width / 2) >= 10 => {
+        VisualizerMode::Perimeter | VisualizerMode::RingWave
+            if area.height.min(area.width / 2) >= 10 =>
+        {
             // Terminal cells are approximately twice as tall as they are wide.
             let side = area.height.min(area.width / 2);
             let depth = (side / 4).clamp(2, 6).min((side - 8) / 2);
@@ -156,9 +175,18 @@ fn cover_layout(area: Rect, visualizer: VisualizerMode) -> CoverLayout {
                 height,
             );
             result.cover = cover;
-            result.perimeter = Some(SquarePerimeter { cover, depth });
+            let margin = Some(SquarePerimeter { cover, depth });
+            if visualizer == VisualizerMode::RingWave {
+                result.ring = margin;
+            } else {
+                result.perimeter = margin;
+            }
         }
-        VisualizerMode::Bars | VisualizerMode::Perimeter => {
+        VisualizerMode::Bars
+        | VisualizerMode::Perimeter
+        | VisualizerMode::Scope
+        | VisualizerMode::Vectorscope
+        | VisualizerMode::RingWave => {
             let height = (area.height / 4).clamp(1, 10).min(area.height);
             result.cover.height -= height;
             result.towers = Rect::new(area.x, result.cover.bottom(), area.width, height);
@@ -226,15 +254,39 @@ pub fn draw_layout(frame: &mut Frame, app: &mut App, placement: CoverLayout) {
         }
     }
 
-    if !placement.towers.is_empty() {
-        frame.render_widget(
-            FullscreenTowersWidget {
-                analysis,
-                accent1,
-                accent2,
-            },
-            placement.towers,
+    let colors = scope::Palette { accent1, accent2 };
+    if let Some(ring) = placement.ring {
+        let round = mode == CoverMode::Disc;
+        scope::draw_ring(
+            &mut app.vis_glow,
+            frame.buffer_mut(),
+            ring.outer(),
+            ring.cover,
+            round,
+            analysis,
+            &colors,
         );
+    }
+
+    if !placement.towers.is_empty() {
+        let buffer = frame.buffer_mut();
+        let towers = placement.towers;
+        match app.config.visualizer_mode {
+            VisualizerMode::Scope | VisualizerMode::RingWave => {
+                scope::draw_scope(&mut app.vis_glow, buffer, towers, analysis, &colors);
+            }
+            VisualizerMode::Vectorscope => {
+                scope::draw_vectorscope(&mut app.vis_glow, buffer, towers, analysis, &colors);
+            }
+            _ => frame.render_widget(
+                FullscreenTowersWidget {
+                    analysis,
+                    accent1,
+                    accent2,
+                },
+                towers,
+            ),
+        }
     }
 }
 
@@ -368,8 +420,28 @@ mod tests {
             assert_eq!(bars.cover.union(bars.towers), area);
             let off = cover_layout(area, VisualizerMode::Off);
             assert_eq!(off.cover, area);
-            assert!(off.towers.is_empty() && off.perimeter.is_none());
+            assert!(off.towers.is_empty() && off.perimeter.is_none() && off.ring.is_none());
+            for strip in [VisualizerMode::Scope, VisualizerMode::Vectorscope] {
+                let layout = cover_layout(area, strip);
+                assert_eq!(layout.cover, bars.cover);
+                assert_eq!(layout.towers, bars.towers);
+            }
         }
+    }
+
+    #[test]
+    fn ring_wave_frames_the_cover_and_falls_back_to_the_scope_strip() {
+        let area = Rect::new(4, 3, 64, 32);
+        let ring = cover_layout(area, VisualizerMode::RingWave);
+        let perimeter = cover_layout(area, VisualizerMode::Perimeter);
+        assert_eq!(ring.cover, perimeter.cover);
+        assert!(ring.perimeter.is_none() && ring.towers.is_empty());
+        let outer = ring.ring.as_ref().unwrap().outer();
+        assert_eq!(outer.intersection(area), outer);
+        assert_eq!(ring.side_padding(), perimeter.side_padding());
+
+        let small = cover_layout(Rect::new(0, 0, 30, 9), VisualizerMode::RingWave);
+        assert!(small.ring.is_none() && !small.towers.is_empty());
     }
 
     #[test]
@@ -478,6 +550,9 @@ mod tests {
                     for eq in [
                         VisualizerMode::Perimeter,
                         VisualizerMode::Bars,
+                        VisualizerMode::Scope,
+                        VisualizerMode::Vectorscope,
+                        VisualizerMode::RingWave,
                         VisualizerMode::Off,
                     ] {
                         app.config.visualizer_mode = eq;
@@ -485,6 +560,14 @@ mod tests {
                             .frame_mut()
                             .bands
                             .fill(if eq == VisualizerMode::Bars { 0.4 } else { 0.7 });
+                        let wave = &mut app.analyzer.frame_mut();
+                        for (i, s) in wave.scope.iter_mut().enumerate() {
+                            *s = (i as f32 / 20.0).sin() * 0.8;
+                        }
+                        for (i, p) in wave.xy.iter_mut().enumerate() {
+                            let s = (i as f32 / 7.0).sin() * 0.8;
+                            *p = (s, -s * 0.5);
+                        }
                         for palette in [
                             GlyphPalette::Ascii,
                             GlyphPalette::HalfBlock,
@@ -506,6 +589,22 @@ mod tests {
                             assert_eq!(
                                 towers,
                                 eq == VisualizerMode::Bars,
+                                "{width}×{height} {view:?} {cover_mode:?} {eq:?}"
+                            );
+                            let braille = buffer.content().iter().any(|cell| {
+                                cell.symbol()
+                                    .chars()
+                                    .next()
+                                    .is_some_and(|ch| ('\u{2801}'..='\u{28ff}').contains(&ch))
+                            });
+                            assert_eq!(
+                                braille,
+                                matches!(
+                                    eq,
+                                    VisualizerMode::Scope
+                                        | VisualizerMode::Vectorscope
+                                        | VisualizerMode::RingWave
+                                ),
                                 "{width}×{height} {view:?} {cover_mode:?} {eq:?}"
                             );
                             let dots = buffer
