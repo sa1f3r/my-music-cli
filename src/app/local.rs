@@ -669,9 +669,14 @@ mod tests {
         app.roots = vec![fixture.0.clone()];
         let (requests, received) = bounded(4);
         app.stream_req_tx = requests;
-        let YtmItem::Track { item, .. } =
-            track("PlayingID01", "Song".into(), "Artist".into(), None, None, None)
-        else {
+        let YtmItem::Track { item, .. } = track(
+            "PlayingID01",
+            "Song".into(),
+            "Artist".into(),
+            None,
+            None,
+            None,
+        ) else {
             unreachable!()
         };
         let tid = crate::core::queue::ytm_track_id(&item.id);

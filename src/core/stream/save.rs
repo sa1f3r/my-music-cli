@@ -164,7 +164,8 @@ impl<W: Write> OggWriter<W> {
             lacing.push((packet.len() % 255) as u8);
         }
         debug_assert!(lacing.len() <= 255);
-        let mut page = Vec::with_capacity(27 + lacing.len() + packets.iter().map(|p| p.len()).sum::<usize>());
+        let mut page =
+            Vec::with_capacity(27 + lacing.len() + packets.iter().map(|p| p.len()).sum::<usize>());
         page.extend(b"OggS");
         page.push(0);
         page.push(flags);
@@ -241,7 +242,9 @@ pub fn square_jpeg(image_bytes: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     square
         .to_rgb8()
-        .write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 92))
+        .write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(
+            &mut out, 92,
+        ))
         .map_err(|e| e.to_string())?;
     Ok(out)
 }
@@ -268,10 +271,12 @@ pub fn write_tags(path: &Path, tags: &SavedTags, cover: Option<Vec<u8>>) -> Resu
     }
     if let Some(cover) = cover {
         tag.remove_picture_type(PictureType::CoverFront);
-        tag.push_picture(Picture::unchecked(cover)
-            .pic_type(PictureType::CoverFront)
-            .mime_type(MimeType::Jpeg)
-            .build());
+        tag.push_picture(
+            Picture::unchecked(cover)
+                .pic_type(PictureType::CoverFront)
+                .mime_type(MimeType::Jpeg)
+                .build(),
+        );
     }
     tag.save_to_path(path, WriteOptions::default())
         .map_err(|e| e.to_string())
@@ -361,7 +366,11 @@ mod tests {
                 DecodeStep::Error(e) => panic!("{e}"),
             }
         }
-        eprintln!("decoded {:.2}s from {}", frames as f64 / 48_000.0, dst.display());
+        eprintln!(
+            "decoded {:.2}s from {}",
+            frames as f64 / 48_000.0,
+            dst.display()
+        );
         assert!(frames > 48_000);
         if std::env::var_os("MUSIC_CLI_KEEP").is_none() {
             let _ = std::fs::remove_file(dst);

@@ -1,8 +1,8 @@
+use crate::core::audio::speed::{self, Wsola};
 use crate::core::audio::{BLOCK_FRAMES, MAX_CHANNELS, PcmBlock};
 use crate::core::stream::http_source::RangeMediaSource;
 use crate::core::stream::icy::LiveIcySource;
 use crate::core::types::{Playable, SourceCapabilities, SourceFormatInfo, TrackId, TrackSource};
-use crate::core::audio::speed::{self, Wsola};
 use audioadapter_buffers::direct::SequentialSliceOfVecs;
 use crossbeam_channel::Sender;
 use rubato::{
@@ -428,8 +428,7 @@ impl TrackDecoder {
         // Positions stay in source time, so progress, seeking and lyrics follow the track itself.
         let start_ms = self.buffered_position_ms().max(self.last_end_ms);
         let end_ms = start_ms
-            + (valid_frames as f64 * 1000.0 * self.effective_speed() / self.out_rate as f64)
-                as u64;
+            + (valid_frames as f64 * 1000.0 * self.effective_speed() / self.out_rate as f64) as u64;
         self.last_end_ms = end_ms;
 
         let mut block = PcmBlock {
@@ -619,8 +618,8 @@ mod tests {
         wav.extend(b"data");
         wav.extend(size.to_le_bytes());
         for i in 0..frames {
-            let s = ((std::f32::consts::TAU * 440.0 * i as f32 / rate as f32).sin() * 12_000.0)
-                as i16;
+            let s =
+                ((std::f32::consts::TAU * 440.0 * i as f32 / rate as f32).sin() * 12_000.0) as i16;
             wav.extend(s.to_le_bytes());
             wav.extend(s.to_le_bytes());
         }
@@ -640,8 +639,13 @@ mod tests {
             artist: String::new(),
             duration_ms: None,
         };
-        for (speed, change_pitch) in [(1.0, true), (0.5, true), (2.0, true), (0.5, false), (1.5, false)]
-        {
+        for (speed, change_pitch) in [
+            (1.0, true),
+            (0.5, true),
+            (2.0, true),
+            (0.5, false),
+            (1.5, false),
+        ] {
             for out_rate in [44_100, 48_000] {
                 let mut dec = TrackDecoder::open(&playable, out_rate, 2, None).unwrap();
                 dec.speed_override = Some((speed, change_pitch));
@@ -669,7 +673,10 @@ mod tests {
                     "speed {speed} @ {out_rate}: track ends at {last_end} ms"
                 );
                 let body = &left[left.len() / 10..left.len() * 9 / 10];
-                let crossings = body.windows(2).filter(|w| (w[0] < 0.0) != (w[1] < 0.0)).count();
+                let crossings = body
+                    .windows(2)
+                    .filter(|w| (w[0] < 0.0) != (w[1] < 0.0))
+                    .count();
                 let hz = crossings as f32 / 2.0 / (body.len() as f32 / out_rate as f32);
                 let expected_hz = if change_pitch { 440.0 * speed } else { 440.0 };
                 assert!(
@@ -719,7 +726,10 @@ mod tests {
                     "pitch {change_pitch} @ {out_rate}: {secs}s after seek"
                 );
                 let body = &left[left.len() / 10..left.len() * 9 / 10];
-                let crossings = body.windows(2).filter(|w| (w[0] < 0.0) != (w[1] < 0.0)).count();
+                let crossings = body
+                    .windows(2)
+                    .filter(|w| (w[0] < 0.0) != (w[1] < 0.0))
+                    .count();
                 let hz = crossings as f32 / 2.0 / (body.len() as f32 / out_rate as f32);
                 let expected = if change_pitch { 220.0 } else { 440.0 };
                 assert!(
@@ -753,7 +763,11 @@ mod tests {
                 let mut blocks = 0usize;
                 loop {
                     let speed = steps[(blocks / 4).min(steps.len() - 1)];
-                    let pitch = if blocks > 60 { !change_pitch } else { change_pitch };
+                    let pitch = if blocks > 60 {
+                        !change_pitch
+                    } else {
+                        change_pitch
+                    };
                     dec.speed_override = Some((speed, pitch));
                     match dec.next_block(1) {
                         DecodeStep::Block(b) => {

@@ -77,9 +77,7 @@ impl Wsola {
         let hop = frame / 2;
         let tolerance = (sample_rate as usize * 12) / 1000;
         let window = (0..frame)
-            .map(|n| {
-                0.5 - 0.5 * (std::f32::consts::TAU * n as f32 / frame as f32).cos()
-            })
+            .map(|n| 0.5 - 0.5 * (std::f32::consts::TAU * n as f32 / frame as f32).cos())
             .collect();
         Self {
             channels,
@@ -262,7 +260,10 @@ mod tests {
         let left: Vec<f32> = samples.iter().step_by(2).copied().collect();
         let skip = rate as usize / 10;
         let body = &left[skip..left.len() - skip];
-        let crossings = body.windows(2).filter(|w| (w[0] < 0.0) != (w[1] < 0.0)).count();
+        let crossings = body
+            .windows(2)
+            .filter(|w| (w[0] < 0.0) != (w[1] < 0.0))
+            .count();
         crossings as f32 / (body.len() as f32 / rate as f32)
     }
 
@@ -272,7 +273,10 @@ mod tests {
             let out = stretch(tempo);
             let secs = out.len() as f32 / 2.0 / 48_000.0;
             let expected = 2.0 / tempo;
-            assert!((secs - expected).abs() < 0.1, "tempo {tempo}: {secs}s vs {expected}s");
+            assert!(
+                (secs - expected).abs() < 0.1,
+                "tempo {tempo}: {secs}s vs {expected}s"
+            );
             let zc = zero_crossings_per_sec(&out, 48_000);
             assert!((zc - 880.0).abs() < 30.0, "tempo {tempo}: {zc} crossings/s");
         }

@@ -216,7 +216,11 @@ pub fn draw_aux_controls(frame: &mut Frame, app: &mut App, aux_area: Rect, icons
     let speed = app.config.playback_speed;
     frame.render_widget(
         Paragraph::new(icons.speed(speed))
-            .style(if (speed - 1.0).abs() < 0.001 { dim } else { active })
+            .style(if (speed - 1.0).abs() < 0.001 {
+                dim
+            } else {
+                active
+            })
             .alignment(Alignment::Center),
         aux[7],
     );

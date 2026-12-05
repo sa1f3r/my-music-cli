@@ -594,7 +594,10 @@ fn yt_download(
     let (downloaded, converted) = match &lame {
         Some(lame) => match to_mp3(lame, &downloaded) {
             Ok(mp3) => (mp3, None),
-            Err(e) => (downloaded, Some(format!("mp3 не получился ({e}), оставлен оригинал"))),
+            Err(e) => (
+                downloaded,
+                Some(format!("mp3 не получился ({e}), оставлен оригинал")),
+            ),
         },
         None => (downloaded, None),
     };
@@ -782,7 +785,13 @@ mod tests {
         assert!(after("--print").contains("filepath"));
         assert!(args.contains(&"--no-simulate".into()));
         // No ffmpeg and no re-encoding.
-        for flag in ["-x", "--audio-format", "--embed-thumbnail", "--embed-metadata", "--ffmpeg-location"] {
+        for flag in [
+            "-x",
+            "--audio-format",
+            "--embed-thumbnail",
+            "--embed-metadata",
+            "--ffmpeg-location",
+        ] {
             assert!(!args.contains(&flag.into()), "{flag}");
         }
     }

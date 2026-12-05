@@ -87,7 +87,11 @@ pub fn install_lame() -> Result<PathBuf, String> {
             .creation_flags(CREATE_NO_WINDOW)
             .status()
             .map_err(|e| format!("Не удалось распаковать LAME: {e}"))?;
-        let arch = if cfg!(target_pointer_width = "64") { "x64" } else { "win32" };
+        let arch = if cfg!(target_pointer_width = "64") {
+            "x64"
+        } else {
+            "win32"
+        };
         let unpacked = out.join(arch);
         if !status.success() || !unpacked.join(LAME_BIN).is_file() {
             return Err("Не удалось распаковать LAME".to_owned());
@@ -96,9 +100,9 @@ pub fn install_lame() -> Result<PathBuf, String> {
         std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
         for entry in std::fs::read_dir(&unpacked).map_err(|e| e.to_string())? {
             let path = entry.map_err(|e| e.to_string())?.path();
-            let keep = path.extension().is_some_and(|e| {
-                e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("dll")
-            });
+            let keep = path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("dll"));
             if keep && let Some(name) = path.file_name() {
                 std::fs::copy(&path, dest.join(name)).map_err(|e| e.to_string())?;
             }
@@ -129,8 +133,21 @@ pub fn encode_mp3(lame: &Path, src: &Path, dst: &Path) -> Result<(), String> {
 
     let mut cmd = Command::new(lame);
     cmd.args([
-        "-r", "-s", "48", "--bitwidth", "16", "--signed", "--little-endian", "-m", "j", "-b",
-        "320", "-q", "2", "--silent", "-",
+        "-r",
+        "-s",
+        "48",
+        "--bitwidth",
+        "16",
+        "--signed",
+        "--little-endian",
+        "-m",
+        "j",
+        "-b",
+        "320",
+        "-q",
+        "2",
+        "--silent",
+        "-",
     ])
     .arg(dst)
     .stdin(Stdio::piped())
@@ -138,7 +155,9 @@ pub fn encode_mp3(lame: &Path, src: &Path, dst: &Path) -> Result<(), String> {
     .stderr(Stdio::null());
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
-    let mut child = cmd.spawn().map_err(|e| format!("LAME не запускается: {e}"))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("LAME не запускается: {e}"))?;
     let mut stdin = child.stdin.take().ok_or("LAME не принимает звук")?;
 
     let mut frames = 0usize;
@@ -276,9 +295,10 @@ mod tests {
     /// Run by hand: MUSIC_CLI_LAME=path\to\lame.exe MUSIC_CLI_WEBM=file.webm cargo test real_mp3
     #[test]
     fn real_mp3_encode_keeps_the_length() {
-        let (Some(lame), Some(src)) =
-            (std::env::var_os("MUSIC_CLI_LAME"), std::env::var_os("MUSIC_CLI_WEBM"))
-        else {
+        let (Some(lame), Some(src)) = (
+            std::env::var_os("MUSIC_CLI_LAME"),
+            std::env::var_os("MUSIC_CLI_WEBM"),
+        ) else {
             return;
         };
         let dst = std::env::temp_dir().join(format!("encode-{}.mp3", std::process::id()));
