@@ -1,9 +1,3 @@
-mod app;
-mod config;
-mod core;
-mod ui;
-
-use app::App;
 use crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
 };
@@ -16,7 +10,9 @@ use ratatui::backend::CrosstermBackend;
 use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
-use ui::terminal_graphics::{GraphicsProtocol, probe};
+use term_player::app::App;
+use term_player::ui;
+use term_player::ui::terminal_graphics::{GraphicsProtocol, probe};
 
 #[derive(Default)]
 struct TerminalSession {

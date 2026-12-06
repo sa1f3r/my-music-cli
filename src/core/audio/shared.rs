@@ -25,6 +25,8 @@ pub struct OutputSharedState {
     pub position_ms: AtomicU64,
     pub underruns: AtomicU64,
     pub paused: AtomicBool,
+    /// The output stream died (device unplugged, route closed by the OS); the app reopens it.
+    pub stream_lost: AtomicBool,
     volume_bits: AtomicU32,
 }
 
@@ -39,6 +41,7 @@ impl OutputSharedState {
             position_ms: AtomicU64::new(0),
             underruns: AtomicU64::new(0),
             paused: AtomicBool::new(true),
+            stream_lost: AtomicBool::new(false),
             volume_bits: AtomicU32::new(initial_volume.clamp(0.0, 1.0).to_bits()),
         }
     }
@@ -198,6 +201,7 @@ impl SharedOutput {
             mode: OutputMode::Shared,
         };
 
+        let lost = shared.clone();
         let mut engine_cb = CallbackState {
             cons,
             analysis_prod,
@@ -211,7 +215,16 @@ impl SharedOutput {
             was_starved: false,
         };
 
-        let err_fn = |_err| {};
+        // Android closes an AAudio stream when the route changes (a cable or headset goes
+        // away); the stream then stays silent until it is opened again.
+        let err_fn = move |err: cpal::Error| {
+            if !matches!(
+                err.kind(),
+                cpal::ErrorKind::Xrun | cpal::ErrorKind::DeviceChanged
+            ) {
+                lost.stream_lost.store(true, Ordering::Release);
+            }
+        };
 
         let stream = match sample_format {
             SampleFormat::F32 => device

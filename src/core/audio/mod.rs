@@ -93,6 +93,16 @@ struct SnapshotMeta {
 }
 
 impl AudioEngine {
+    /// The output stream died since the last call: the caller should open it again.
+    pub fn take_stream_lost(&self) -> bool {
+        self.shared_state.stream_lost.swap(false, Ordering::AcqRel)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lose_stream(&self) {
+        self.shared_state.stream_lost.store(true, Ordering::Release);
+    }
+
     pub fn start(
         initial_volume: f32,
         initial_device: Option<String>,

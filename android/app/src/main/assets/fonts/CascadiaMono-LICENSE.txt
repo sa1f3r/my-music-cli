@@ -1,0 +1,4 @@
+Cascadia Mono — the default font of Windows Terminal.
+Copyright (c) 2019 - Present, Microsoft Corporation, with Reserved Font Name Cascadia Code.
+Licensed under the SIL Open Font License, Version 1.1: https://openfontlicense.org
+Source: https://github.com/microsoft/cascadia-code

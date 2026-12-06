@@ -437,7 +437,7 @@ fn build_active_word_line(
     Line::from(spans)
 }
 
-fn draw_karaoke_block(frame: &mut Frame, app: &App, area: Rect, max_lines: usize) {
+pub(crate) fn draw_karaoke_block(frame: &mut Frame, app: &App, area: Rect, max_lines: usize) {
     let pos_ms = app.snapshot.position_ms;
     let accent = accent_color(app);
     let dim_near = Style::default().fg(Color::Rgb(110, 118, 134));

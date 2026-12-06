@@ -310,8 +310,14 @@ pub fn decode(
 ) -> Result<Value, ApiError> {
     let mut response = match result {
         Ok(response) => response,
-        Err(ureq::Error::StatusCode(400..=499)) => return Err(ApiError::Denied),
-        Err(_) => return Err(ApiError::Uncertain),
+        Err(error) => {
+            #[cfg(target_os = "android")]
+            crate::app::android_log(&format!("YouTube запрос: {error}"));
+            return Err(match error {
+                ureq::Error::StatusCode(400..=499) => ApiError::Denied,
+                _ => ApiError::Uncertain,
+            });
+        }
     };
     if response.status().as_u16() == 204
         || response

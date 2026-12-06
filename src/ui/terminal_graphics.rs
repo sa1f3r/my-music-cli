@@ -21,6 +21,8 @@ pub enum GraphicsProtocol {
     Kitty,
     Sixel,
     ITerm2,
+    /// The Android app: frames are handed over as RGBA pixels and drawn natively.
+    Native,
     #[default]
     None,
 }
@@ -61,6 +63,16 @@ impl TerminalCaps {
         }
     }
 
+    /// The host draws images itself (Android); `cell` is a character cell in pixels.
+    pub fn native(cell: (u16, u16), background: [u8; 3]) -> Self {
+        Self {
+            protocol: GraphicsProtocol::Native,
+            cell: Some(cell),
+            background,
+            reason: "",
+        }
+    }
+
     fn unavailable(reason: &'static str, background: [u8; 3]) -> Self {
         Self {
             protocol: GraphicsProtocol::None,
@@ -95,6 +107,7 @@ impl TerminalCaps {
             GraphicsProtocol::Kitty => "Графика · Kitty".into(),
             GraphicsProtocol::Sixel => "Графика · Sixel".into(),
             GraphicsProtocol::ITerm2 => "Графика · iTerm2".into(),
+            GraphicsProtocol::Native => "Графика · HD".into(),
             GraphicsProtocol::None => format!("Графика · Pixel · {}", self.reason),
         }
     }
@@ -431,10 +444,11 @@ impl GraphicsManager {
             }
             // A terminal paints Sixel bands in groups of six pixels.
             (width, sixel_height(height))
-        } else if width.max(height) > 400 {
+        } else if width.max(height) > max_side(protocol) {
+            let max = max_side(protocol);
             (
-                (width * 400 / width.max(height)).max(1),
-                (height * 400 / width.max(height)).max(1),
+                (width * max / width.max(height)).max(1),
+                (height * max / width.max(height)).max(1),
             )
         } else {
             (width, height)
@@ -590,13 +604,34 @@ impl GraphicsManager {
                 GraphicsProtocol::Kitty => kitty(&mut writer, placement.id, rect, &ready.data)?,
                 GraphicsProtocol::Sixel => writer.write_all(&ready.data)?,
                 GraphicsProtocol::ITerm2 => iterm(&mut writer, rect, &ready.data)?,
-                GraphicsProtocol::None => {}
+                GraphicsProtocol::Native | GraphicsProtocol::None => {}
             }
         }
         writer.write_all(b"\x1b8")?;
         writer.flush()?;
         self.active.clone_from(&self.wanted);
         Ok(())
+    }
+
+    /// The images to show this frame, for a host that draws them itself
+    /// ([`GraphicsProtocol::Native`]). Marks them as shown.
+    pub fn native_images(&mut self) -> Vec<NativeImage> {
+        let images = self
+            .wanted
+            .iter()
+            .filter_map(|(surface, placement)| {
+                let ready = self.surfaces.get(surface)?.ready.clone()?;
+                Some(NativeImage {
+                    rect: placement.rect,
+                    serial: ready.serial,
+                    width: ready.key.size.0,
+                    height: ready.key.size.1,
+                    ready,
+                })
+            })
+            .collect();
+        self.active.clone_from(&self.wanted);
+        images
     }
 
     pub fn cleanup(&mut self, mut writer: impl Write) -> io::Result<()> {
@@ -608,11 +643,36 @@ impl GraphicsManager {
     }
 }
 
+/// One image placed over the cell grid, as premultiplied RGBA pixels.
+#[derive(Clone)]
+pub struct NativeImage {
+    pub rect: Rect,
+    /// Changes whenever the pixels do.
+    pub serial: u64,
+    pub width: u32,
+    pub height: u32,
+    ready: Arc<Ready>,
+}
+
+impl NativeImage {
+    pub fn pixels(&self) -> &[u8] {
+        &self.ready.data
+    }
+}
+
+fn max_side(protocol: GraphicsProtocol) -> u32 {
+    if protocol == GraphicsProtocol::Native {
+        640
+    } else {
+        400
+    }
+}
+
 pub fn erase_all(protocol: GraphicsProtocol, mut writer: impl Write) -> io::Result<()> {
     match protocol {
         GraphicsProtocol::Kitty => writer.write_all(KITTY_DELETE_ALL)?,
         GraphicsProtocol::Sixel | GraphicsProtocol::ITerm2 => writer.write_all(b"\x1b[2J")?,
-        GraphicsProtocol::None => {}
+        GraphicsProtocol::Native | GraphicsProtocol::None => {}
     }
     writer.flush()
 }
@@ -682,6 +742,15 @@ fn encode(
     background: [u8; 3],
 ) -> io::Result<Vec<u8>> {
     let (width, height) = image.dimensions();
+    if protocol == GraphicsProtocol::Native {
+        for pixel in image.pixels_mut() {
+            let alpha = u16::from(pixel[3]);
+            for channel in &mut pixel.0[..3] {
+                *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
+            }
+        }
+        return Ok(image.into_raw());
+    }
     if protocol == GraphicsProtocol::Sixel {
         use icy_sixel::{EncodeOptions, PixelAspectRatio, SixelImage};
         composite_background(&mut image, background);

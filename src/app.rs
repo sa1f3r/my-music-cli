@@ -56,6 +56,22 @@ enum ConfigTestTarget {
     File(PathBuf),
 }
 
+/// Knobs turned by dragging sideways (touch screens have no mouse wheel).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Knob {
+    Speed,
+    Volume,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct KnobDrag {
+    pub knob: Knob,
+    pub col: u16,
+    pub row: u16,
+    pub start: f32,
+    pub moved: bool,
+}
+
 pub struct App {
     pub config: AppConfig,
     saved_config: AppConfig,
@@ -107,6 +123,26 @@ pub struct App {
     pub active_tab: SourceTab,
     radio_search: TextField,
     pub search_focused: bool,
+    /// A finger or mouse held on the speed/volume knob: dragging sideways turns it.
+    pub knob_drag: Option<KnobDrag>,
+    /// Phone layout (Android): list + mini player, full player on top of it.
+    pub mobile: bool,
+    /// The full-screen player is open over the list (phone layout).
+    pub mobile_player: bool,
+    /// Lyrics under the cover in the full-screen player (phone layout).
+    pub mobile_lyrics: bool,
+    /// When the "previous" button was last tapped: a second tap soon after goes back a track.
+    pub mobile_prev_tap: Option<Instant>,
+    /// Phone layout: first visible row of the settings page and of the folder browser.
+    pub mobile_settings_scroll: usize,
+    /// Something only the phone app can do (open the sign-in page), picked up by the host.
+    pub platform_request: Option<&'static str>,
+    /// YouTube videos being saved and saved in this run (download buttons show it).
+    pub yt_downloading: std::collections::HashSet<String>,
+    pub yt_downloaded: std::collections::HashSet<String>,
+    pub folder_scroll: usize,
+    /// Phone folder browser: the folder shown and its subfolders, read once per folder.
+    pub folder_cache: Option<(PathBuf, Vec<String>)>,
     pub show_help: bool,
     pub show_settings: bool,
     pub show_folder_picker: bool,
@@ -227,6 +263,17 @@ impl App {
             active_tab: SourceTab::Local,
             radio_search: TextField::default(),
             search_focused: false,
+            knob_drag: None,
+            mobile: false,
+            mobile_player: false,
+            mobile_lyrics: true,
+            mobile_prev_tap: None,
+            mobile_settings_scroll: 0,
+            platform_request: None,
+            yt_downloading: Default::default(),
+            yt_downloaded: Default::default(),
+            folder_scroll: 0,
+            folder_cache: None,
             show_help: false,
             show_settings: false,
             show_folder_picker: false,
@@ -303,7 +350,10 @@ impl App {
     }
 
     pub fn set_status(&mut self, msg: impl Into<String>) {
-        self.status_msg = Some((msg.into(), Instant::now()));
+        let msg = msg.into();
+        #[cfg(target_os = "android")]
+        android_log(&msg);
+        self.status_msg = Some((msg, Instant::now()));
     }
 
     pub fn current_track(&self) -> Option<&TrackMeta> {
@@ -333,7 +383,16 @@ impl App {
         let mut refresh_library = false;
         while let Ok(res) = self.stream_res_rx.try_recv() {
             match res {
-                StreamResult::YtDownload { generation, result } => {
+                StreamResult::YtDownload {
+                    generation,
+                    video_id,
+                    result,
+                } => {
+                    self.yt_downloading.remove(&video_id);
+                    if result.is_ok() {
+                        self.yt_downloaded.insert(video_id);
+                    }
+                    self.hitboxes.invalidate();
                     // A completed download changes the library even if the account changed.
                     if let Ok((_, folder)) = &result {
                         refresh_library |= self.roots.iter().any(|root| folder.starts_with(root));
@@ -464,6 +523,20 @@ impl App {
                     self.finish_device_switch(request_id, active, analysis, Some(message));
                 }
             }
+        }
+
+        // The phone app unpacks Python and yt-dlp in the background after start.
+        if cfg!(target_os = "android")
+            && !self.ytm.capabilities.helper
+            && crate::core::stream::youtube::launcher_ready()
+        {
+            self.ytm.capabilities.helper = true;
+            self.ytm.capabilities.runtime = Some("quickjs");
+        }
+
+        if self.pending_device.is_none() && self.audio.take_stream_lost() {
+            self.set_status("Аудиовыход пропал, подключаю заново");
+            self.apply_selected_device(self.config.audio_device.clone());
         }
 
         let is_playing = self.snapshot.state == TransportState::Playing;
@@ -629,6 +702,12 @@ impl App {
         (track_ms as f64 / f64::from(speed::clamp_speed(self.config.playback_speed))).round() as u64
     }
 
+    /// The current track streams from YouTube (it can be saved).
+    pub fn playing_youtube(&self) -> bool {
+        self.current_track()
+            .is_some_and(|t| matches!(t.source, TrackSource::HttpVod { .. }))
+    }
+
     fn playing_live_stream(&self) -> bool {
         self.current_track()
             .is_some_and(|t| matches!(t.source, TrackSource::LiveStream { .. }))
@@ -686,6 +765,13 @@ impl App {
         }
     }
 
+    /// A text field has focus: a phone shows its on-screen keyboard.
+    pub fn wants_keyboard(&self) -> bool {
+        (self.search_focused && !self.has_modal())
+            || (self.show_folder_picker && !self.mobile)
+            || self.ytm.account.dialog.is_some()
+    }
+
     pub fn has_modal(&self) -> bool {
         self.show_settings
             || self.show_folder_picker
@@ -737,7 +823,107 @@ impl App {
             .unwrap_or_default();
         self.folder_input.set(&initial_path);
         self.folder_preset_idx = 0;
+        self.folder_scroll = 0;
+        self.folder_cache = None;
         self.show_folder_picker = true;
+    }
+
+    /// Phone folder browser: the folder it shows, taken from the path field.
+    pub fn folder_browse_path(&self) -> PathBuf {
+        let raw = self.folder_input.as_str().trim();
+        let path = crate::config::expand_user_path(raw);
+        if !raw.is_empty() && path.is_dir() {
+            return path;
+        }
+        self.folder_places()
+            .into_iter()
+            .map(|(_, path)| path)
+            .next()
+            .unwrap_or_else(|| PathBuf::from("/"))
+    }
+
+    /// Phone folder browser: quick places, shown above the list.
+    pub fn folder_places(&self) -> Vec<(String, PathBuf)> {
+        #[cfg(target_os = "android")]
+        let places: Vec<(String, PathBuf)> = {
+            let storage = PathBuf::from("/storage/emulated/0");
+            vec![
+                ("Память".to_owned(), storage.clone()),
+                ("Music".to_owned(), storage.join("Music")),
+                ("Download".to_owned(), storage.join("Download")),
+            ]
+        };
+        #[cfg(not(target_os = "android"))]
+        let places: Vec<(String, PathBuf)> = self
+            .folder_presets
+            .iter()
+            .map(|(_, path)| {
+                let name = path.file_name().map_or_else(
+                    || path.display().to_string(),
+                    |n| n.to_string_lossy().into_owned(),
+                );
+                (name, path.clone())
+            })
+            .collect();
+        places
+            .into_iter()
+            .filter(|(_, path)| path.is_dir())
+            .collect()
+    }
+
+    /// Phone folder browser: subfolders of the shown folder, hidden ones left out.
+    pub fn folder_children(&mut self) -> Vec<String> {
+        let path = self.folder_browse_path();
+        if let Some((cached, dirs)) = &self.folder_cache
+            && *cached == path
+        {
+            return dirs.clone();
+        }
+        let mut dirs: Vec<String> = std::fs::read_dir(&path)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|entry| entry.path().is_dir())
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .filter(|name| !name.starts_with('.'))
+                    .collect()
+            })
+            .unwrap_or_default();
+        dirs.sort_by_key(|name| name.to_lowercase());
+        self.folder_cache = Some((path, dirs.clone()));
+        dirs
+    }
+
+    pub fn folder_go(&mut self, path: PathBuf) {
+        self.folder_input.set(&path.display().to_string());
+        self.folder_scroll = 0;
+        self.hitboxes.invalidate();
+    }
+
+    pub fn folder_enter(&mut self, index: usize) {
+        if let Some(name) = self.folder_children().get(index) {
+            let path = self.folder_browse_path().join(name);
+            self.folder_go(path);
+        }
+    }
+
+    pub fn folder_up(&mut self) {
+        let path = self.folder_browse_path();
+        if cfg!(target_os = "android") && path == std::path::Path::new("/storage/emulated/0") {
+            return;
+        }
+        if let Some(parent) = path.parent() {
+            self.folder_go(parent.to_path_buf());
+        }
+    }
+
+    pub fn folder_scroll_by(&mut self, delta: isize) {
+        let count = self.folder_children().len();
+        self.folder_scroll = self
+            .folder_scroll
+            .saturating_add_signed(delta)
+            .min(count.saturating_sub(1));
+        self.hitboxes.invalidate();
     }
 
     pub fn close_folder_picker(&mut self) {
@@ -889,7 +1075,16 @@ impl App {
                 return;
             }
         };
-        if !self.ytm.capabilities.helper {
+        self.download_yt_item(item);
+    }
+
+    /// Saves one YouTube track into the library folder (the phone's per-track button).
+    pub fn download_yt_item(&mut self, item: crate::core::types::YtTrackItem) {
+        if self.yt_downloading.contains(&item.id) {
+            return;
+        }
+        // Android downloads the player's own stream: no yt-dlp there.
+        if !self.ytm.capabilities.helper && !cfg!(target_os = "android") {
             self.set_status("Для скачивания нужен yt-dlp: открой вкладку YouTube (2) и нажми I");
             return;
         }
@@ -904,6 +1099,8 @@ impl App {
             return;
         }
         self.set_status(format!("Скачиваю «{}» в {}...", item.title, dest.display()));
+        self.yt_downloading.insert(item.id.clone());
+        self.hitboxes.invalidate();
         let _ = self.stream_req_tx.try_send(StreamRequest::YtDownload {
             session: self.ytm.account.session.clone(),
             generation: self.ytm.session_generation,
@@ -991,6 +1188,7 @@ impl App {
         self.audio_devices = list_output_devices();
         self.audio_devices.sort();
         self.audio_devices.dedup();
+        self.mobile_settings_scroll = 0;
         self.show_settings = true;
         self.hitboxes.invalidate();
     }
@@ -1108,6 +1306,27 @@ impl App {
         }
     }
 
+    /// Phone layout: a swipe moves the list itself, not the selection.
+    pub fn scroll_mobile_list(&mut self, delta: isize) {
+        self.hitboxes.invalidate();
+        let len = match self.active_tab {
+            SourceTab::Local => self.local_rows.len(),
+            SourceTab::Radio => self.radio_stations.len(),
+            SourceTab::YouTube => {
+                self.ytm_move_grid(0, delta);
+                return;
+            }
+        };
+        let scroll = if self.active_tab == SourceTab::Local {
+            &mut self.list_scroll
+        } else {
+            &mut self.radio_scroll
+        };
+        *scroll = scroll
+            .saturating_add_signed(delta)
+            .min(len.saturating_sub(1));
+    }
+
     pub fn click_active_list_row(&mut self, row: usize) {
         match self.active_tab {
             SourceTab::Local => {
@@ -1130,6 +1349,11 @@ impl App {
 
     pub fn toggle_icon_set(&mut self) {
         self.config.icon_set = self.config.icon_set.toggle();
+        self.persist_config();
+    }
+
+    /// Writes changed settings to disk now (the Android app may be killed without a shutdown).
+    pub fn save_config(&mut self) {
         self.persist_config();
     }
 
@@ -1334,5 +1558,49 @@ mod tests {
             app.snapshot.output_format.unwrap().device_name,
             "Current default"
         );
+    }
+}
+
+/// Status messages also go to logcat (tag "music"), so problems can be read over adb.
+#[cfg(test)]
+mod stream_loss_tests {
+    use super::*;
+    use crate::config::AppConfig;
+
+    #[test]
+    fn a_lost_output_stream_is_reopened_on_the_selected_device() {
+        let (mut app, commands, _events) = App::for_test(AppConfig::default());
+        while commands.try_recv().is_ok() {}
+        app.audio.lose_stream();
+        app.tick(0.1);
+        let reopened = std::iter::from_fn(|| commands.try_recv().ok()).any(|command| {
+            matches!(
+                command,
+                AudioCommand::SetDevice {
+                    device_name: None,
+                    ..
+                }
+            )
+        });
+        assert!(reopened);
+        assert!(app.pending_device.is_some());
+        app.tick(0.1);
+        assert!(!app.audio.take_stream_lost());
+    }
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn android_log(message: &str) {
+    #[link(name = "log")]
+    unsafe extern "C" {
+        fn __android_log_write(
+            priority: std::ffi::c_int,
+            tag: *const std::ffi::c_char,
+            text: *const std::ffi::c_char,
+        ) -> std::ffi::c_int;
+    }
+    if let Ok(text) = std::ffi::CString::new(message) {
+        // 4 = ANDROID_LOG_INFO.
+        unsafe { __android_log_write(4, c"music".as_ptr(), text.as_ptr()) };
     }
 }

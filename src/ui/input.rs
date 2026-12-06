@@ -1,6 +1,6 @@
-use crate::app::App;
 use crate::app::local::LocalView;
-use crate::core::audio::speed::SPEED_STEP;
+use crate::app::{App, Knob, KnobDrag};
+use crate::core::audio::speed::{self, SPEED_STEP};
 use crate::core::types::{PlayerView, SourceTab};
 use crate::core::ytm::model::BrowseTarget;
 use crate::ui::hitboxes::HitAction;
@@ -188,6 +188,23 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         return;
     }
 
+    if app.mobile {
+        // Phone: Back (Esc) closes the full-screen player, Tab opens and closes it.
+        match code {
+            KeyCode::Esc if app.mobile_player => {
+                app.mobile_player = false;
+                app.hitboxes.invalidate();
+                return;
+            }
+            KeyCode::Tab | KeyCode::Char('f' | 'F') => {
+                app.mobile_player = !app.mobile_player;
+                app.hitboxes.invalidate();
+                return;
+            }
+            _ => {}
+        }
+    }
+
     match code {
         KeyCode::Char('q') | KeyCode::Char('Q') => app.should_quit = true,
         KeyCode::Char('?' | ',') => {
@@ -313,7 +330,69 @@ fn handle_key(app: &mut App, key: KeyEvent) {
     }
 }
 
+/// Volume change per cell of a sideways drag on the volume knob.
+pub const VOLUME_DRAG_STEP: f32 = 0.02;
+
+/// A held knob follows the pointer wherever it goes, until the button is released.
+fn drag_knob(app: &mut App, mouse: MouseEvent) -> bool {
+    let Some(mut drag) = app.knob_drag else {
+        return false;
+    };
+    match mouse.kind {
+        MouseEventKind::Drag(MouseButton::Left) => {
+            let dx = i32::from(mouse.column) - i32::from(drag.col);
+            drag.moved |= dx != 0;
+            app.knob_drag = Some(drag);
+            match drag.knob {
+                Knob::Speed => {
+                    let next = speed::clamp_speed(drag.start + dx as f32 * SPEED_STEP);
+                    if next != app.config.playback_speed {
+                        app.set_speed(next);
+                    }
+                }
+                Knob::Volume => {
+                    let next = (drag.start + dx as f32 * VOLUME_DRAG_STEP).clamp(0.0, 1.0);
+                    if (next - app.config.volume).abs() > 0.001 {
+                        app.adjust_volume(next - app.config.volume);
+                    }
+                }
+            }
+        }
+        MouseEventKind::Up(MouseButton::Left) => {
+            app.knob_drag = None;
+            // A plain click (tap) on the speed resets it, as before.
+            if !drag.moved && drag.knob == Knob::Speed {
+                app.set_speed(1.0);
+            }
+        }
+        MouseEventKind::Moved => return false,
+        _ => {
+            app.knob_drag = None;
+            return false;
+        }
+    }
+    app.hitboxes.invalidate();
+    true
+}
+
+fn grab_knob(app: &mut App, knob: Knob, point: Position) {
+    let start = match knob {
+        Knob::Speed => app.config.playback_speed,
+        Knob::Volume => app.config.volume,
+    };
+    app.knob_drag = Some(KnobDrag {
+        knob,
+        col: point.x,
+        row: point.y,
+        start,
+        moved: false,
+    });
+}
+
 fn handle_mouse(app: &mut App, mouse: MouseEvent) {
+    if drag_knob(app, mouse) {
+        return;
+    }
     let point = Position::new(mouse.column, mouse.row);
     let modal = app.has_modal();
     app.hitboxes.point_at(point);
@@ -328,6 +407,10 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) {
     };
     let target = app.hitboxes.hit(point, modal).cloned();
     if modal && scroll != 0 {
+        if app.show_folder_picker && app.mobile {
+            app.folder_scroll_by(scroll);
+            return;
+        }
         if app.ytm.account.dialog.is_some() {
             crate::ui::ytm_account::scroll(app, scroll);
             app.hitboxes.invalidate();
@@ -356,6 +439,7 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) {
             HitAction::Volume => app.adjust_volume(-0.05 * scroll as f32),
             HitAction::Speed => app.adjust_speed(-SPEED_STEP * scroll as f32),
             HitAction::TrackList => app.move_active_list(scroll * 3),
+            HitAction::MobileList => app.scroll_mobile_list(scroll),
             HitAction::YtmCard(..) => app.ytm_move_grid(0, scroll),
             _ => {}
         }
@@ -412,14 +496,41 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) {
                 app.hitboxes.invalidate();
             }
             HitAction::Sort => app.cycle_sort(false),
-            HitAction::Speed => app.set_speed(1.0),
+            HitAction::Speed => grab_knob(app, Knob::Speed, point),
             HitAction::TrackList => app.click_active_list_row(usize::from(point.y - target.rect.y)),
             HitAction::Volume if app.showing_ytm() => {
                 let fraction = f32::from(point.x - target.rect.x)
                     / f32::from(target.rect.width.saturating_sub(1).max(1));
                 app.adjust_volume(fraction - app.config.volume);
+                grab_knob(app, Knob::Volume, point);
             }
-            HitAction::Volume | HitAction::SettingsViewport => {}
+            HitAction::Volume => grab_knob(app, Knob::Volume, point),
+            HitAction::SettingsViewport => {}
+            HitAction::MobileList => {
+                let item = (point.y - target.rect.y) / crate::ui::mobile_view::ITEM_ROWS;
+                app.click_active_list_row(usize::from(item));
+            }
+            HitAction::MobilePrevious => app.tap_previous(),
+            HitAction::MobileOpenPlayer => {
+                app.mobile_player = true;
+                app.search_focused = false;
+            }
+            HitAction::MobileClosePlayer => app.mobile_player = false,
+            HitAction::MobileLyrics => app.mobile_lyrics = !app.mobile_lyrics,
+            HitAction::MobileDownload => app.download_selected_yt(),
+            HitAction::FolderClose => app.close_folder_picker(),
+            HitAction::FolderUp => app.folder_up(),
+            HitAction::FolderChoose => {
+                let path = app.folder_browse_path();
+                app.set_library_folder(path);
+            }
+            HitAction::FolderPlace(index) => {
+                if let Some((_, path)) = app.folder_places().into_iter().nth(index) {
+                    app.folder_go(path);
+                }
+            }
+            HitAction::FolderEnter(index) => app.folder_enter(index),
+            HitAction::FolderList => {}
         }
     }
 }
@@ -542,6 +653,105 @@ mod tests {
         }
     }
 
+    fn release(app: &mut App, action: HitAction) {
+        let rect = app.hitboxes.target(&action).unwrap().rect;
+        handle_event(
+            app,
+            Event::Mouse(MouseEvent {
+                column: rect.x,
+                row: rect.y,
+                kind: MouseEventKind::Up(MouseButton::Left),
+                modifiers: KeyModifiers::NONE,
+            }),
+        );
+    }
+
+    fn mouse_at(app: &mut App, column: u16, row: u16, kind: MouseEventKind) {
+        handle_event(
+            app,
+            Event::Mouse(MouseEvent {
+                column,
+                row,
+                kind,
+                modifiers: KeyModifiers::NONE,
+            }),
+        );
+    }
+
+    #[test]
+    fn speed_and_volume_turn_by_dragging_sideways() {
+        let (mut app, _commands, _events) = App::for_test(AppConfig::default());
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let mut draw = |app: &mut App| {
+            terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+        };
+        draw(&mut app);
+        let rect = app.hitboxes.target(&HitAction::Speed).unwrap().rect;
+        let (x, y) = (rect.x + 2, rect.y);
+        mouse_at(&mut app, x, y, MouseEventKind::Down(MouseButton::Left));
+        assert_eq!(
+            app.config.playback_speed, 1.0,
+            "pressing alone changes nothing"
+        );
+        // Five cells right: +5 steps. The pointer may leave the knob while held.
+        mouse_at(
+            &mut app,
+            x + 5,
+            y + 3,
+            MouseEventKind::Drag(MouseButton::Left),
+        );
+        assert_eq!(app.config.playback_speed, 1.25);
+        let screen = draw(&mut app);
+        assert!(
+            screen.contains("2.0x") && screen.contains("1.25x"),
+            "the strip is shown"
+        );
+        mouse_at(
+            &mut app,
+            x.saturating_sub(40),
+            y,
+            MouseEventKind::Drag(MouseButton::Left),
+        );
+        assert_eq!(app.config.playback_speed, speed::MIN_SPEED);
+        mouse_at(&mut app, x - 2, y, MouseEventKind::Drag(MouseButton::Left));
+        mouse_at(&mut app, x - 2, y, MouseEventKind::Up(MouseButton::Left));
+        assert!(app.knob_drag.is_none());
+        assert_eq!(
+            app.config.playback_speed, 0.9,
+            "a drag does not reset on release"
+        );
+        assert!(!draw(&mut app).contains("2.0x"), "the strip goes away");
+
+        let start = app.config.volume;
+        let rect = app.hitboxes.target(&HitAction::Volume).unwrap().rect;
+        mouse_at(
+            &mut app,
+            rect.x,
+            rect.y,
+            MouseEventKind::Down(MouseButton::Left),
+        );
+        mouse_at(
+            &mut app,
+            rect.x.saturating_sub(5),
+            rect.y,
+            MouseEventKind::Drag(MouseButton::Left),
+        );
+        mouse_at(
+            &mut app,
+            rect.x.saturating_sub(5),
+            rect.y,
+            MouseEventKind::Up(MouseButton::Left),
+        );
+        assert!((app.config.volume - (start - 0.1).max(0.0)).abs() < 0.001);
+    }
+
     fn scroll(app: &mut App, action: HitAction, kind: MouseEventKind) {
         let rect = app.hitboxes.target(&action).unwrap().rect;
         handle_event(
@@ -603,6 +813,7 @@ mod tests {
             .draw(|frame| crate::ui::draw(frame, &mut app))
             .unwrap();
         click(&mut app, HitAction::Speed);
+        release(&mut app, HitAction::Speed);
         assert_eq!(app.config.playback_speed, 1.0);
         press(&mut app, KeyCode::Char('c'));
         handle_event(

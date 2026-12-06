@@ -523,6 +523,30 @@ impl App {
             self.seek_to_ms(0);
             return;
         }
+        self.previous_in_queue();
+    }
+
+    /// Phone "previous" button: a tap rewinds the track to its start, a double tap goes
+    /// to the previous track.
+    pub fn tap_previous(&mut self) {
+        let now = std::time::Instant::now();
+        let double = self
+            .mobile_prev_tap
+            .is_some_and(|last| now.duration_since(last) < std::time::Duration::from_millis(500));
+        if double {
+            self.mobile_prev_tap = None;
+            self.previous_in_queue();
+        } else {
+            self.mobile_prev_tap = Some(now);
+            if self.snapshot.seekable && self.snapshot.track_id.is_some() {
+                self.seek_to_ms(0);
+            } else {
+                self.previous_in_queue();
+            }
+        }
+    }
+
+    fn previous_in_queue(&mut self) {
         self.revoke_prime();
         if let Some(pos) = self.queue.previous() {
             self.advance_to(pos);

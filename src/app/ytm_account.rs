@@ -16,6 +16,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AccountAction {
+    /// Phone: sign in on Google's own page in a web view; its cookies become the session.
+    SignIn,
     Device,
     BrowserCookies,
     CookieFile,
@@ -228,7 +230,21 @@ impl App {
         }
     }
 
+    /// Phone: the web view signed in and wrote the account's cookies to `path`.
+    pub fn sign_in_with_cookie_file(&mut self, path: PathBuf) {
+        if !self.config.ytm_save_session {
+            self.config.ytm_save_session = true;
+            self.persist_config();
+        }
+        self.ytm.account.status = None;
+        self.start_ytm_login(Login::File(path, 0), true);
+    }
+
     pub fn ytm_account_action(&mut self, action: AccountAction) {
+        if action == AccountAction::SignIn {
+            self.platform_request = Some("sign-in");
+            return;
+        }
         if action == AccountAction::Logout {
             self.ytm_logout();
             return;

@@ -57,6 +57,7 @@ pub enum StreamRequest {
 pub enum StreamResult {
     YtDownload {
         generation: u64,
+        video_id: String,
         result: Result<(String, PathBuf), String>,
     },
     YtHelperInstalled(PathBuf),
@@ -67,7 +68,36 @@ pub enum StreamResult {
     RadioSearchDone(Vec<RadioStation>),
 }
 
+/// How to run yt-dlp when it is not an executable of its own: on Android it is a Python
+/// zipapp run by the Python the app ships (youtubedl-android), with QuickJS for YouTube's
+/// JavaScript challenges. Set by the Kotlin side once Python is unpacked.
+#[derive(Clone, Debug)]
+pub struct Launcher {
+    pub python: PathBuf,
+    pub script: PathBuf,
+    pub quickjs: PathBuf,
+    pub env: Vec<(String, String)>,
+}
+
+static LAUNCHER: Mutex<Option<Launcher>> = Mutex::new(None);
+
+pub fn set_launcher(launcher: Launcher) {
+    *LAUNCHER.lock().unwrap_or_else(|e| e.into_inner()) = Some(launcher);
+}
+
+fn launcher() -> Option<Launcher> {
+    LAUNCHER.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// yt-dlp is ready to run through the shipped Python.
+pub fn launcher_ready() -> bool {
+    launcher().is_some_and(|l| l.python.is_file() && l.script.is_file())
+}
+
 pub fn find_yt_dlp() -> Option<PathBuf> {
+    if let Some(launcher) = launcher() {
+        return (launcher.python.is_file() && launcher.script.is_file()).then_some(launcher.script);
+    }
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
@@ -108,6 +138,7 @@ pub fn spawn_stream_worker() -> (Sender<StreamRequest>, Receiver<StreamResult>) 
                         mp3,
                     } => StreamResult::YtDownload {
                         generation,
+                        video_id: item.id.clone(),
                         result: yt_download(&item, &dest_dir, &session, mp3),
                     },
                     StreamRequest::YtInstallHelper => install_yt_dlp_helper(),
@@ -129,6 +160,15 @@ pub fn spawn_stream_worker() -> (Sender<StreamRequest>, Receiver<StreamResult>) 
 }
 
 pub(crate) fn hidden_cmd(bin: &PathBuf) -> Command {
+    if let Some(launcher) = launcher().filter(|l| l.script == *bin) {
+        let mut cmd = Command::new(&launcher.python);
+        cmd.arg(&launcher.script)
+            .envs(launcher.env.iter().map(|(k, v)| (k, v)))
+            .arg("--js-runtimes")
+            .arg(format!("quickjs:{}", launcher.quickjs.display()));
+        return cmd;
+    }
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut cmd = Command::new(bin);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -168,6 +208,14 @@ fn run_yt_dlp_with_auth(
         return Ok(output);
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
+    #[cfg(target_os = "android")]
+    for line in stderr
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .take(40)
+    {
+        crate::app::android_log(&format!("yt-dlp: {line}"));
+    }
     if stderr.lines().any(runtime_warning) {
         Err("Для yt-dlp нужен JS runtime, например Deno".into())
     } else if stderr.contains("Sign in") || stderr.contains("cookies") {
@@ -385,6 +433,10 @@ pub fn spawn_resolver(name: &str, responses: Sender<ResolveResponse>) -> Sender<
 }
 
 pub fn find_js_runtime() -> Option<&'static str> {
+    if launcher().is_some() {
+        // The launcher passes its own QuickJS.
+        return None;
+    }
     let paths = std::env::var_os("PATH")?;
     let suffix = std::env::consts::EXE_SUFFIX;
     ["deno", "node", "quickjs", "bun"].into_iter().find(|name| {
@@ -400,6 +452,45 @@ fn runtime_warning(message: &str) -> bool {
         || lower.contains("challenge solving")
 }
 
+/// The stream a player answer offers, with title, artist and cover filled in from it.
+fn direct_source(
+    item: &YtTrackItem,
+    root: &serde_json::Value,
+    audio: &innertube::DirectAudio<'_>,
+) -> ResolvedSource {
+    let mut item = item.clone();
+    let details = &root["videoDetails"];
+    if item.title.starts_with("YouTube · ")
+        && let Some(title) = details["title"].as_str()
+    {
+        item.title = title.into();
+    }
+    if matches!(item.artist.as_str(), "YouTube" | "YouTube Music")
+        && let Some(author) = details["author"].as_str()
+    {
+        item.artist = author.replace(" - Topic", "");
+    }
+    item.thumbnail = item.thumbnail.or_else(|| {
+        details
+            .pointer("/thumbnail/thumbnails")?
+            .as_array()?
+            .last()?["url"]
+            .as_str()
+            .map(str::to_owned)
+    });
+    item.duration_ms = Some(audio.duration_ms);
+    ResolvedSource {
+        source: TrackSource::HttpVod {
+            url: audio.url.into(),
+            ext: audio.ext.into(),
+            headers: vec![("User-Agent".into(), innertube::PLAYER_USER_AGENT.into())],
+            cover_url: item.thumbnail.clone(),
+        },
+        duration_ms: item.duration_ms,
+        item,
+    }
+}
+
 fn yt_resolve(
     agent: &ureq::Agent,
     item: &YtTrackItem,
@@ -410,55 +501,38 @@ fn yt_resolve(
         return Err("Некорректный идентификатор видео YouTube".into());
     }
     let helper = find_yt_dlp();
-    if (session.cookies().is_none() || helper.is_none())
-        && let Some(root) = innertube::fetch_player(agent, &item.id)
-        && let Some(audio) = innertube::direct_audio(&root)
-    {
-        let mut item = item.clone();
-        let details = &root["videoDetails"];
-        if item.title.starts_with("YouTube · ")
-            && let Some(title) = details["title"].as_str()
-        {
-            item.title = title.into();
-        }
-        if matches!(item.artist.as_str(), "YouTube" | "YouTube Music")
-            && let Some(author) = details["author"].as_str()
-        {
-            item.artist = author.replace(" - Topic", "");
-        }
-        item.thumbnail = item.thumbnail.or_else(|| {
-            details
-                .pointer("/thumbnail/thumbnails")?
-                .as_array()?
-                .last()?["url"]
-                .as_str()
-                .map(str::to_owned)
-        });
-        item.duration_ms = Some(audio.duration_ms);
-        let resolved = ResolvedSource {
-            source: TrackSource::HttpVod {
-                url: audio.url.into(),
-                ext: audio.ext.into(),
-                headers: vec![("User-Agent".into(), innertube::PLAYER_USER_AGENT.into())],
-                cover_url: item.thumbnail.clone(),
+    let mut direct_error = None;
+    // On a phone the direct request is much faster than starting Python, so it goes first;
+    // yt-dlp with the account's cookies is the way past a "not a bot" check.
+    if cfg!(target_os = "android") || session.cookies().is_none() || helper.is_none() {
+        match innertube::try_fetch_player(agent, &item.id) {
+            Ok(root) => match innertube::direct_audio(&root) {
+                Some(audio) => {
+                    let resolved = direct_source(item, &root, &audio);
+                    // After a rejected URL, verify the replacement before giving it the last retry.
+                    if resolved.url_is_fresh()
+                        && (!force_refresh
+                            || agent
+                                .get(audio.url)
+                                .header("Range", "bytes=0-0")
+                                .call()
+                                .is_ok())
+                    {
+                        return Ok(resolved);
+                    }
+                    direct_error = Some("ссылка на аудио уже недействительна".to_owned());
+                }
+                None => direct_error = Some(innertube::unplayable_reason(&root)),
             },
-            duration_ms: item.duration_ms,
-            item,
-        };
-        // After a rejected URL, verify the replacement before giving it the last retry.
-        if resolved.url_is_fresh()
-            && (!force_refresh
-                || agent
-                    .get(audio.url)
-                    .header("Range", "bytes=0-0")
-                    .call()
-                    .is_ok())
-        {
-            return Ok(resolved);
+            Err(error) => direct_error = Some(error),
         }
     }
 
+    let helper = helper.filter(|_| !cfg!(target_os = "android") || session.cookies().is_some());
     let Some(bin) = helper else {
+        if cfg!(target_os = "android") {
+            return Err(direct_error.unwrap_or_else(|| "YouTube не ответил".into()));
+        }
         return Err(format!(
             "{YT_DLP_BIN_NAME} не найден. Нажми I во вкладке YouTube, чтобы скачать."
         ));
@@ -559,9 +633,26 @@ fn yt_download(
     session: &Session,
     mp3: bool,
 ) -> Result<(String, PathBuf), String> {
-    let Some(bin) = find_yt_dlp() else {
-        return Err(format!("{YT_DLP_BIN_NAME} не найден"));
+    // Without yt-dlp, and first of all on a phone: save the stream the player itself uses.
+    // On a phone yt-dlp (with the account's cookies) is only the way past a "not a bot" check.
+    let helper = find_yt_dlp();
+    let Some(bin) = helper.clone().filter(|_| !cfg!(target_os = "android")) else {
+        let direct = yt_download_direct(item, dest_dir, mp3);
+        let Some(bin) = helper.filter(|_| direct.is_err() && session.cookies().is_some()) else {
+            return direct;
+        };
+        return yt_download_helper(&bin, item, dest_dir, session, mp3);
     };
+    yt_download_helper(&bin, item, dest_dir, session, mp3)
+}
+
+fn yt_download_helper(
+    bin: &PathBuf,
+    item: &YtTrackItem,
+    dest_dir: &PathBuf,
+    session: &Session,
+    mp3: bool,
+) -> Result<(String, PathBuf), String> {
     let lame = if mp3 {
         Some(lame::find_lame().ok_or("Для mp3 нужен LAME: Настройки (O) → L")?)
     } else {
@@ -579,7 +670,7 @@ fn yt_download(
     let args = download_args(&tpl_str, &url);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
 
-    let output = run_yt_dlp_with_auth(&bin, &args, session)?;
+    let output = run_yt_dlp_with_auth(bin, &args, session)?;
     let info = String::from_utf8_lossy(&output.stdout)
         .lines()
         .rev()
@@ -604,6 +695,151 @@ fn yt_download(
     let finished = match finish_download(&downloaded, &info, item) {
         Ok(()) => item.title.clone(),
         Err(e) => format!("{} (без обложки и тегов: {e})", item.title),
+    };
+    let finished = match converted {
+        Some(note) => format!("{finished} ({note})"),
+        None => finished,
+    };
+    Ok((finished, dest_dir.clone()))
+}
+
+/// Download without yt-dlp: the same direct audio stream the player plays (Opus in WebM or
+/// AAC in M4A), fetched in ranges, then converted/tagged exactly like a yt-dlp download.
+fn yt_download_direct(
+    item: &YtTrackItem,
+    dest_dir: &PathBuf,
+    mp3: bool,
+) -> Result<(String, PathBuf), String> {
+    use std::io::{Read, Write};
+    if !valid_video_id(&item.id) {
+        return Err("Некорректный ID YouTube".into());
+    }
+    let lame = if mp3 {
+        Some(lame::find_lame().ok_or("Для mp3 нужен LAME: Настройки (O) → L")?)
+    } else {
+        None
+    };
+    let root = innertube::try_fetch_player(&innertube::player_agent(), &item.id)?;
+    let audio =
+        innertube::direct_audio(&root).ok_or_else(|| innertube::unplayable_reason(&root))?;
+    let details = &root["videoDetails"];
+    let title = if item.title.starts_with("YouTube · ") || item.title.is_empty() {
+        details["title"].as_str().unwrap_or(&item.id).to_owned()
+    } else {
+        item.title.clone()
+    };
+    let artist = if matches!(item.artist.as_str(), "" | "YouTube" | "YouTube Music") {
+        details["author"]
+            .as_str()
+            .unwrap_or("YouTube")
+            .replace(" - Topic", "")
+    } else {
+        item.artist.clone()
+    };
+    let thumbnail = item.thumbnail.clone().or_else(|| {
+        details
+            .pointer("/thumbnail/thumbnails")?
+            .as_array()?
+            .last()?["url"]
+            .as_str()
+            .map(str::to_owned)
+    });
+
+    std::fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
+    let clean = |s: &str| -> String {
+        s.chars()
+            .map(|c| {
+                if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+                    || c.is_control()
+                {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .collect::<String>()
+            .trim()
+            .trim_end_matches('.')
+            .to_owned()
+    };
+    let downloaded = dest_dir.join(format!(
+        "{} - {}.{}",
+        clean(&artist),
+        clean(&title),
+        audio.ext
+    ));
+    let part = downloaded.with_extension(format!("{}.part", audio.ext));
+
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(60)))
+        .user_agent(innertube::PLAYER_USER_AGENT)
+        .http_status_as_error(false)
+        .build()
+        .new_agent();
+    let fetched = (|| -> Result<(), String> {
+        const CHUNK: u64 = 1 << 20;
+        let mut file = std::fs::File::create(&part).map_err(|e| e.to_string())?;
+        let mut offset = 0u64;
+        loop {
+            let mut resp = agent
+                .get(audio.url)
+                .header("Range", format!("bytes={}-{}", offset, offset + CHUNK - 1))
+                .call()
+                .map_err(|e| format!("YouTube: {e}"))?;
+            let status = resp.status().as_u16();
+            if status == 416 && offset > 0 {
+                break;
+            }
+            if !(200..300).contains(&status) {
+                return Err(format!("YouTube ответил {status}"));
+            }
+            let total = resp
+                .headers()
+                .get("Content-Range")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.rsplit('/').next()?.parse::<u64>().ok());
+            let mut body = Vec::new();
+            resp.body_mut()
+                .as_reader()
+                .read_to_end(&mut body)
+                .map_err(|e| e.to_string())?;
+            if body.is_empty() {
+                break;
+            }
+            file.write_all(&body).map_err(|e| e.to_string())?;
+            offset += body.len() as u64;
+            if status == 200 || total.is_some_and(|t| offset >= t) {
+                break;
+            }
+        }
+        file.flush().map_err(|e| e.to_string())
+    })();
+    if let Err(e) = fetched {
+        let _ = std::fs::remove_file(&part);
+        return Err(e);
+    }
+    std::fs::rename(&part, &downloaded).map_err(|e| e.to_string())?;
+
+    let mut info = serde_json::json!({ "title": title, "artist": artist });
+    if audio.ext == "webm" {
+        info["acodec"] = "opus".into();
+    }
+    if let Some(url) = &thumbnail {
+        info["thumbnail"] = url.clone().into();
+    }
+    let (downloaded, converted) = match &lame {
+        Some(lame) => match to_mp3(lame, &downloaded) {
+            Ok(mp3) => (mp3, None),
+            Err(e) => (
+                downloaded,
+                Some(format!("mp3 не получился ({e}), оставлен оригинал")),
+            ),
+        },
+        None => (downloaded, None),
+    };
+    let finished = match finish_download(&downloaded, &info, item) {
+        Ok(()) => title,
+        Err(e) => format!("{title} (без обложки и тегов: {e})"),
     };
     let finished = match converted {
         Some(note) => format!("{finished} ({note})"),

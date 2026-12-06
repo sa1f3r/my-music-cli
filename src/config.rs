@@ -83,10 +83,12 @@ impl Default for AppConfig {
             audio_device: None,
             output_mode: OutputMode::Shared,
             favorite_stations: Vec::new(),
-            ytm_save_session: false,
+            // On the phone a sign-in should survive a restart, like in any app.
+            ytm_save_session: cfg!(target_os = "android"),
             playback_speed: 1.0,
             speed_changes_pitch: true,
-            download_mp3: false,
+            // On the phone downloads are MP3 by default (LAME is built into the app).
+            download_mp3: cfg!(target_os = "android"),
             extra: BTreeMap::new(),
         }
     }

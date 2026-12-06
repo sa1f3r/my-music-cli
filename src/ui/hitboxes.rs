@@ -47,6 +47,22 @@ pub enum HitAction {
     TrackList,
     SettingsViewport,
     Settings(SettingsAction),
+    /// Phone layout: the list of finger-sized items (tap plays/opens, swipe scrolls).
+    MobileList,
+    /// Phone layout: tap rewinds, double tap goes to the previous track.
+    MobilePrevious,
+    MobileOpenPlayer,
+    MobileClosePlayer,
+    MobileLyrics,
+    /// Phone layout: save the playing YouTube track.
+    MobileDownload,
+    /// Phone folder browser.
+    FolderClose,
+    FolderUp,
+    FolderChoose,
+    FolderPlace(usize),
+    FolderEnter(usize),
+    FolderList,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

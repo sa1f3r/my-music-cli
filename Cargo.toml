@@ -4,6 +4,9 @@ version = "0.3.1"
 edition = "2024"
 description = "Hi-Res terminal audio player with ASCII art animations, FFT visualizer, lyrics, and streaming"
 
+[workspace]
+members = ["android/jni"]
+
 [dependencies]
 # Audio output & decoding
 cpal = { version = "=0.18.2", default-features = false }

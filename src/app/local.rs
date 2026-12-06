@@ -601,6 +601,7 @@ mod tests {
             results
                 .send(crate::core::stream::youtube::StreamResult::YtDownload {
                     generation,
+                    video_id: String::new(),
                     result: Ok((track.title.clone(), fixture.0.clone())),
                 })
                 .unwrap();
@@ -691,6 +692,8 @@ mod tests {
         app.ytm.capabilities.helper = true;
         for tab in [SourceTab::Local, SourceTab::Radio, SourceTab::YouTube] {
             app.switch_tab(tab);
+            // One download per track at a time: forget the previous round's.
+            app.yt_downloading.clear();
             app.download_selected_yt();
             // Opening the radio tab also queues a station search; skip it.
             let (got, dest_dir) = received

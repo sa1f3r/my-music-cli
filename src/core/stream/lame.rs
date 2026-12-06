@@ -2,11 +2,13 @@
 //! request (unofficial LAME 3.100 build from github.com/Chocobo1/lame_win32-build, checked
 //! against its published SHA-256); elsewhere `lame` from the package manager is used.
 
+#[cfg(not(target_os = "android"))]
 use crate::config::app_data_dir;
 use crate::core::audio::decode::{DecodeStep, TrackDecoder};
 use crate::core::types::{Playable, TrackSource};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "android"))]
 use std::process::{Command, Stdio};
 
 #[cfg(windows)]
@@ -14,13 +16,22 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+#[cfg(not(target_os = "android"))]
 const LAME_BIN: &str = if cfg!(windows) { "lame.exe" } else { "lame" };
 
+#[cfg(not(target_os = "android"))]
 fn managed_dir() -> PathBuf {
     app_data_dir().join("bin").join("lame")
 }
 
+/// On Android LAME is compiled into the app (android/jni), so it is always there.
+#[cfg(target_os = "android")]
+pub fn find_lame() -> Option<PathBuf> {
+    Some(PathBuf::from("builtin"))
+}
+
 /// The installed LAME, if any: the player's own copy, next to the player, or on PATH.
+#[cfg(not(target_os = "android"))]
 pub fn find_lame() -> Option<PathBuf> {
     let mut dirs = vec![managed_dir()];
     if let Ok(exe) = std::env::current_exe()
@@ -113,12 +124,128 @@ pub fn install_lame() -> Result<PathBuf, String> {
     result
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "android")]
+pub fn install_lame() -> Result<PathBuf, String> {
+    Ok(PathBuf::from("builtin"))
+}
+
+#[cfg(all(not(windows), not(target_os = "android")))]
 pub fn install_lame() -> Result<PathBuf, String> {
     Err("Установи lame через пакетный менеджер (например, apt/pacman/brew install lame)".into())
 }
 
+/// Re-encodes any audio file the player can open into MP3 (CBR 320k, quality 2), with the
+/// LAME library built into the Android app.
+#[cfg(target_os = "android")]
+pub fn encode_mp3(_lame: &Path, src: &Path, dst: &Path) -> Result<(), String> {
+    use std::ffi::{c_int, c_short, c_uchar, c_void};
+    unsafe extern "C" {
+        fn lame_init() -> *mut c_void;
+        fn lame_set_in_samplerate(l: *mut c_void, rate: c_int) -> c_int;
+        fn lame_set_num_channels(l: *mut c_void, channels: c_int) -> c_int;
+        fn lame_set_brate(l: *mut c_void, kbps: c_int) -> c_int;
+        fn lame_set_quality(l: *mut c_void, q: c_int) -> c_int;
+        fn lame_set_mode(l: *mut c_void, mode: c_int) -> c_int;
+        fn lame_set_bWriteVbrTag(l: *mut c_void, on: c_int) -> c_int;
+        fn lame_set_write_id3tag_automatic(l: *mut c_void, on: c_int);
+        fn lame_init_params(l: *mut c_void) -> c_int;
+        fn lame_encode_buffer_interleaved(
+            l: *mut c_void,
+            pcm: *mut c_short,
+            frames: c_int,
+            out: *mut c_uchar,
+            out_size: c_int,
+        ) -> c_int;
+        fn lame_encode_flush(l: *mut c_void, out: *mut c_uchar, out_size: c_int) -> c_int;
+        fn lame_close(l: *mut c_void) -> c_int;
+    }
+    struct Lame(*mut c_void);
+    impl Drop for Lame {
+        fn drop(&mut self) {
+            unsafe { lame_close(self.0) };
+        }
+    }
+
+    const RATE: u32 = 48_000;
+    const JOINT_STEREO: c_int = 1;
+    let playable = Playable {
+        track_id: 0,
+        source: TrackSource::Local(src.to_path_buf()),
+        title: String::new(),
+        artist: String::new(),
+        duration_ms: None,
+    };
+    let mut decoder = TrackDecoder::open(&playable, RATE, 2, None)?;
+    decoder.ignore_speed_knob();
+
+    let lame = Lame(unsafe { lame_init() });
+    if lame.0.is_null() {
+        return Err("LAME не запускается".into());
+    }
+    unsafe {
+        lame_set_in_samplerate(lame.0, RATE as c_int);
+        lame_set_num_channels(lame.0, 2);
+        lame_set_brate(lame.0, 320);
+        lame_set_mode(lame.0, JOINT_STEREO);
+        lame_set_quality(lame.0, 2);
+        lame_set_bWriteVbrTag(lame.0, 0);
+        lame_set_write_id3tag_automatic(lame.0, 0);
+        if lame_init_params(lame.0) < 0 {
+            return Err("LAME не принял параметры".into());
+        }
+    }
+    let mut file = std::io::BufWriter::new(std::fs::File::create(dst).map_err(|e| e.to_string())?);
+    let mut frames = 0usize;
+    let mut pcm: Vec<i16> = Vec::new();
+    let mut mp3: Vec<u8> = Vec::new();
+    loop {
+        let block = match decoder.next_block(0) {
+            DecodeStep::Block(block) => block,
+            DecodeStep::Eof => break,
+            DecodeStep::Error(e) => return Err(e),
+        };
+        let n = block.valid_frames;
+        if n == 0 {
+            continue;
+        }
+        frames += n;
+        pcm.clear();
+        pcm.extend(
+            block.samples[..n * 2]
+                .iter()
+                .map(|&s| (s.clamp(-1.0, 1.0) * 32767.0).round() as i16),
+        );
+        mp3.resize(n * 5 / 4 + 7200, 0);
+        let written = unsafe {
+            lame_encode_buffer_interleaved(
+                lame.0,
+                pcm.as_mut_ptr(),
+                n as c_int,
+                mp3.as_mut_ptr(),
+                mp3.len() as c_int,
+            )
+        };
+        if written < 0 {
+            return Err(format!("LAME прервался ({written})"));
+        }
+        file.write_all(&mp3[..written as usize])
+            .map_err(|e| e.to_string())?;
+    }
+    mp3.resize(7200, 0);
+    let written = unsafe { lame_encode_flush(lame.0, mp3.as_mut_ptr(), mp3.len() as c_int) };
+    if written > 0 {
+        file.write_all(&mp3[..written as usize])
+            .map_err(|e| e.to_string())?;
+    }
+    file.flush().map_err(|e| e.to_string())?;
+    if frames == 0 {
+        return Err("в файле нет звука".into());
+    }
+    Ok(())
+}
+
 /// Re-encodes any audio file the player can open into MP3 (CBR 320k, LAME `-q 2`).
+#[cfg(not(target_os = "android"))]
 pub fn encode_mp3(lame: &Path, src: &Path, dst: &Path) -> Result<(), String> {
     const RATE: u32 = 48_000;
     let playable = Playable {
@@ -189,10 +316,12 @@ pub fn encode_mp3(lame: &Path, src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg_attr(target_os = "android", allow(dead_code))]
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+#[cfg_attr(target_os = "android", allow(dead_code))]
 fn sha256(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,

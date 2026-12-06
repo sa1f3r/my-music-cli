@@ -249,68 +249,123 @@ fn rows(app: &App) -> Vec<Row> {
         },
     ));
 
-    rows.push(Row::section("YouTube Music и авторизация"));
-    if app.ytm.capabilities.helper {
-        rows.push(Row::info("helper", "yt-dlp · найден"));
-    } else {
-        let mut row = Row::action(
-            SettingsAction::InstallHelper,
-            if app.ytm.helper_installing {
-                "yt-dlp · загружается…"
+    #[cfg(target_os = "android")]
+    {
+        rows.push(Row::section("YouTube Music и авторизация"));
+        rows.push(Row::info(
+            "helper",
+            if app.ytm.capabilities.helper {
+                "yt-dlp · встроен, с аккаунтом проходит проверку «не бот»"
             } else {
-                "yt-dlp · установить [I]"
+                "yt-dlp · распаковывается…"
             },
-        );
-        row.pending = app.ytm.helper_installing;
-        rows.push(row);
-        if let Some(message) = &app.ytm.helper_error {
-            rows.push(Row::info("helper_error", message.clone()));
-        }
+        ));
+        rows.push(Row::action(
+            SettingsAction::DownloadFormat,
+            if app.config.download_mp3 {
+                "Формат скачивания (D) · mp3 320k (перекодирование) [F]"
+            } else {
+                "Формат скачивания (D) · opus (оригинал YouTube) [F]"
+            },
+        ));
+        rows.push(Row::info("lame", "mp3-кодировщик LAME · встроен"));
     }
-    rows.push(Row::action(
-        SettingsAction::DownloadFormat,
-        if app.config.download_mp3 {
-            "Формат скачивания (D) · mp3 320k (перекодирование) [F]"
+    #[cfg(not(target_os = "android"))]
+    {
+        rows.push(Row::section("YouTube Music и авторизация"));
+        if app.ytm.capabilities.helper {
+            rows.push(Row::info("helper", "yt-dlp · найден"));
         } else {
-            "Формат скачивания (D) · opus (оригинал YouTube) [F]"
-        },
-    ));
-    if app.ytm.capabilities.lame {
-        rows.push(Row::info("lame", "mp3-кодировщик LAME · найден"));
-    } else {
-        let mut row = Row::action(
-            SettingsAction::InstallLame,
-            if app.ytm.lame_installing {
-                "mp3-кодировщик LAME · загружается…"
-            } else {
-                "mp3-кодировщик LAME · установить [L] (нужен только для mp3)"
-            },
-        );
-        row.pending = app.ytm.lame_installing;
-        rows.push(row);
-        if let Some(message) = &app.ytm.lame_error {
-            rows.push(Row::info("lame_error", message.clone()));
+            let mut row = Row::action(
+                SettingsAction::InstallHelper,
+                if app.ytm.helper_installing {
+                    "yt-dlp · загружается…"
+                } else {
+                    "yt-dlp · установить [I]"
+                },
+            );
+            row.pending = app.ytm.helper_installing;
+            rows.push(row);
+            if let Some(message) = &app.ytm.helper_error {
+                rows.push(Row::info("helper_error", message.clone()));
+            }
         }
+        rows.push(Row::action(
+            SettingsAction::DownloadFormat,
+            if app.config.download_mp3 {
+                "Формат скачивания (D) · mp3 320k (перекодирование) [F]"
+            } else {
+                "Формат скачивания (D) · opus (оригинал YouTube) [F]"
+            },
+        ));
+        if app.ytm.capabilities.lame {
+            rows.push(Row::info("lame", "mp3-кодировщик LAME · найден"));
+        } else {
+            let mut row = Row::action(
+                SettingsAction::InstallLame,
+                if app.ytm.lame_installing {
+                    "mp3-кодировщик LAME · загружается…"
+                } else {
+                    "mp3-кодировщик LAME · установить [L] (нужен только для mp3)"
+                },
+            );
+            row.pending = app.ytm.lame_installing;
+            rows.push(row);
+            if let Some(message) = &app.ytm.lame_error {
+                rows.push(Row::info("lame_error", message.clone()));
+            }
+        }
+        rows.push(Row::info(
+            "js_runtime",
+            app.ytm.capabilities.runtime.map_or_else(
+                || "JS runtime · не найден".to_owned(),
+                |runtime| format!("JS runtime · {runtime}"),
+            ),
+        ));
     }
-    rows.push(Row::info(
-        "js_runtime",
-        app.ytm.capabilities.runtime.map_or_else(
-            || "JS runtime · не найден".to_owned(),
-            |runtime| format!("JS runtime · {runtime}"),
-        ),
-    ));
-    rows.push(Row::info("account", app.ytm.account.session.label()));
-    for (action, label) in [
-        (AccountAction::Device, "Войти по коду"),
-        (AccountAction::BrowserCookies, "Импорт cookies из браузера"),
-        (AccountAction::CookieFile, "Импорт cookies.txt"),
-        (AccountAction::Logout, "Выйти"),
-    ] {
+    let label = app.ytm.account.session.label();
+    let signed_in = label != "Гость";
+    let accounts: &[(AccountAction, &str)] = if !cfg!(target_os = "android") {
+        &[
+            (AccountAction::Device, "Войти по коду"),
+            (AccountAction::BrowserCookies, "Импорт cookies из браузера"),
+            (AccountAction::CookieFile, "Импорт cookies.txt"),
+            (AccountAction::Logout, "Выйти"),
+        ]
+    } else if signed_in {
+        &[
+            (AccountAction::SignIn, "Войти в другой аккаунт"),
+            (AccountAction::Logout, "Выйти"),
+        ]
+    } else {
+        &[
+            (
+                AccountAction::SignIn,
+                "Войти в YouTube · страница Google, как в браузере",
+            ),
+            (
+                AccountAction::CookieFile,
+                "Импорт cookies.txt · если страница входа не пускает",
+            ),
+        ]
+    };
+    if cfg!(target_os = "android") {
+        rows.push(Row::info(
+            "account",
+            match label.rsplit(" · ").next() {
+                Some(name) if signed_in => format!("Аккаунт · {name}"),
+                _ => "Аккаунт · не выполнен вход".to_owned(),
+            },
+        ));
+    } else {
+        rows.push(Row::info("account", label));
+    }
+    for &(action, label) in accounts {
         let mut row = Row::action(SettingsAction::YtmAccount(action), label);
         row.pending = app.ytm.account.pending() && action != AccountAction::Logout;
         rows.push(row);
     }
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "android")))]
     rows.push(Row::action(
         SettingsAction::YtmAccount(AccountAction::Save),
         if app.config.ytm_save_session {
@@ -353,6 +408,74 @@ fn rows(app: &App) -> Vec<Row> {
     rows
 }
 
+/// One item of the phone settings page.
+pub(crate) enum PhoneRow {
+    Section(String),
+    /// Action, title, value, on.
+    Action(SettingsAction, String, String, bool),
+    /// Title, value.
+    Info(String, String),
+}
+
+/// Hotkey hints like " [C]" or " (D)" mean nothing on a touch screen.
+fn strip_hotkeys(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find([' ']) {
+        let (head, tail) = rest.split_at(start);
+        out.push_str(head);
+        let after = &tail[1..];
+        let hint = ['[', '('].iter().zip([']', ')']).find_map(|(open, close)| {
+            let inner = after.strip_prefix(*open)?;
+            let end = inner.find(close)?;
+            (inner[..end].chars().count() == 1).then_some(end + 2)
+        });
+        match hint {
+            Some(len) => rest = &after[len..],
+            None => {
+                out.push(' ');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+pub(crate) fn phone_rows(app: &App) -> Vec<PhoneRow> {
+    rows(app)
+        .into_iter()
+        .filter_map(|row| {
+            let text = strip_hotkeys(&row.text);
+            let (title, mut value) = match text.split_once(" · ") {
+                Some((title, value)) => (title.to_owned(), value.to_owned()),
+                None => (text.clone(), String::new()),
+            };
+            if row.pending {
+                value = if value.is_empty() {
+                    "ожидание…".to_owned()
+                } else {
+                    format!("{value} · ожидание…")
+                };
+            }
+            match row.id {
+                RowId::Section(name) => Some(PhoneRow::Section(name.to_owned())),
+                RowId::Action(
+                    SettingsAction::PlayerView
+                    | SettingsAction::YtmAccount(AccountAction::BrowserCookies),
+                ) => None,
+                RowId::Action(action) => Some(PhoneRow::Action(
+                    action,
+                    title,
+                    value,
+                    row.selected || row.active,
+                )),
+                RowId::Info(_) | RowId::Root(_) => Some(PhoneRow::Info(title, value)),
+            }
+        })
+        .collect()
+}
+
 pub fn move_focus(app: &mut App, delta: isize, wrap: bool) {
     let rows = rows(app);
     app.settings.move_focus(&rows, delta, wrap);
@@ -360,6 +483,15 @@ pub fn move_focus(app: &mut App, delta: isize, wrap: bool) {
 }
 
 pub fn scroll(app: &mut App, delta: isize) {
+    if app.mobile {
+        let count = phone_rows(app).len();
+        app.mobile_settings_scroll = app
+            .mobile_settings_scroll
+            .saturating_add_signed(delta.signum())
+            .min(count.saturating_sub(1));
+        app.hitboxes.invalidate();
+        return;
+    }
     let rows = rows(app);
     app.settings.scroll(&rows, delta);
     app.hitboxes.invalidate();

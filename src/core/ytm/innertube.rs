@@ -242,7 +242,12 @@ pub const PLAYER_USER_AGENT: &str = "com.google.android.apps.youtube.vr.oculus/1
 
 pub fn player_agent() -> ureq::Agent {
     ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(4)))
+        // Phones on mobile data need longer for DNS + TLS + the ~100 KB answer.
+        .timeout_global(Some(Duration::from_secs(if cfg!(target_os = "android") {
+            15
+        } else {
+            4
+        })))
         .user_agent(PLAYER_USER_AGENT)
         .build()
         .new_agent()
@@ -254,7 +259,16 @@ pub struct DirectAudio<'a> {
     pub duration_ms: u64,
 }
 
-pub fn fetch_player(agent: &ureq::Agent, video_id: &str) -> Option<Value> {
+/// The player answer for a video (stream URLs), or why it failed (network, HTTP status,
+/// bad answer). A network failure is retried once.
+pub fn try_fetch_player(agent: &ureq::Agent, video_id: &str) -> Result<Value, String> {
+    match fetch_player_once(agent, video_id) {
+        Err(error) if !error.starts_with("HTTP") => fetch_player_once(agent, video_id),
+        result => result,
+    }
+}
+
+fn fetch_player_once(agent: &ureq::Agent, video_id: &str) -> Result<Value, String> {
     let payload = json!({"videoId": video_id, "context": {"client": {
         "clientName": "ANDROID_VR", "clientVersion": PLAYER_VERSION,
         "deviceMake": "Oculus", "deviceModel": "Quest 3", "androidSdkVersion": 32,
@@ -265,8 +279,30 @@ pub fn fetch_player(agent: &ureq::Agent, video_id: &str) -> Option<Value> {
         .header("X-YouTube-Client-Name", "28")
         .header("X-YouTube-Client-Version", PLAYER_VERSION)
         .send_json(payload)
-        .ok()?;
-    serde_json::from_reader(response.body_mut().as_reader().take(MAX_RESPONSE)).ok()
+        .map_err(|error| match error {
+            ureq::Error::StatusCode(code) => format!("HTTP {code}"),
+            error => format!("нет связи с YouTube ({error})"),
+        })?;
+    serde_json::from_reader(response.body_mut().as_reader().take(MAX_RESPONSE))
+        .map_err(|_| "YouTube прислал непонятный ответ".to_owned())
+}
+
+/// Why a player answer has no playable audio, in words for the status line.
+pub fn unplayable_reason(root: &Value) -> String {
+    let status = &root["playabilityStatus"];
+    let reason = status["reason"].as_str().unwrap_or_default().to_lowercase();
+    if status["status"].as_str() == Some("LOGIN_REQUIRED") && reason.contains("bot") {
+        return "YouTube просит подтвердить, что ты не бот (так бывает через VPN и мобильный \
+                интернет). Войди в аккаунт: меню → Войти в YouTube"
+            .to_owned();
+    }
+    match status["reason"]
+        .as_str()
+        .or_else(|| status["status"].as_str())
+    {
+        Some(reason) => format!("видео недоступно: {reason}"),
+        None => "YouTube не дал ссылку на аудио".to_owned(),
+    }
 }
 
 pub fn direct_audio(root: &Value) -> Option<DirectAudio<'_>> {
@@ -527,5 +563,20 @@ mod tests {
         assert_eq!(direct_audio(&root).unwrap().ext, "m4a");
         root["playabilityStatus"]["status"] = json!("LOGIN_REQUIRED");
         assert!(direct_audio(&root).is_none());
+    }
+}
+
+#[cfg(test)]
+mod network_tests {
+    /// Run by hand: `cargo test --lib live_player -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs the network"]
+    fn live_player_gives_direct_audio() {
+        let agent = super::player_agent();
+        let root = super::try_fetch_player(&agent, "dQw4w9WgXcQ").expect("player answer");
+        match super::direct_audio(&root) {
+            Some(audio) => println!("ok: {} {} ms", audio.ext, audio.duration_ms),
+            None => panic!("{}", super::unplayable_reason(&root)),
+        }
     }
 }

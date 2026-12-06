@@ -6,6 +6,7 @@ pub mod icons;
 pub mod input;
 pub mod keymap;
 pub mod list_pane;
+pub mod mobile_view;
 pub mod player_pane;
 pub mod scope;
 pub mod settings;
@@ -36,6 +37,39 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     };
     let modal = app.has_modal();
     app.graphics.begin_frame(context, modal);
+    if app.mobile {
+        if app.mobile_player || app.active_tab != SourceTab::YouTube {
+            app.ytm.thumbnails.visible(&[], &[], false);
+        }
+        if app.show_folder_picker && app.ytm.account.dialog.is_none() {
+            mobile_view::draw_folder_page(frame, app, area);
+            return;
+        }
+        if app.show_settings && app.ytm.account.dialog.is_none() {
+            mobile_view::draw_settings_page(frame, app, area);
+            return;
+        }
+        mobile_view::draw(frame, app, area);
+    } else {
+        draw_desktop(frame, app, area);
+    }
+
+    if !modal {
+        draw_knob_strip(frame, app, area);
+    }
+
+    if app.ytm.account.dialog.is_some() {
+        ytm_account::draw(frame, app, area);
+    } else if app.show_folder_picker {
+        draw_folder_picker(frame, app, area);
+    } else if app.show_settings {
+        settings::draw_settings_overlay(frame, app, area);
+    } else if app.show_help {
+        draw_help_overlay(frame, area, app.active_tab);
+    }
+}
+
+fn draw_desktop(frame: &mut Frame, app: &mut App, area: Rect) {
     let [header, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
     if app.view_mode == PlayerView::Split || app.showing_ytm() {
         draw_source_header(frame, app, header);
@@ -100,16 +134,6 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         );
 
         draw_footer(frame, app, footer_area);
-    }
-
-    if app.ytm.account.dialog.is_some() {
-        ytm_account::draw(frame, app, area);
-    } else if app.show_folder_picker {
-        draw_folder_picker(frame, app, area);
-    } else if app.show_settings {
-        settings::draw_settings_overlay(frame, app, area);
-    } else if app.show_help {
-        draw_help_overlay(frame, area, app.active_tab);
     }
 }
 
@@ -350,4 +374,171 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
             Constraint::Percentage((100 - percent_x) / 2),
         ])
         .split(vert[1])[1]
+}
+
+/// While a knob is dragged sideways, a scale over its row shows the whole range. One cell is
+/// one step, and the scale is placed so that its thumb stays under the finger or pointer.
+fn draw_knob_strip(frame: &mut Frame, app: &App, area: Rect) {
+    use crate::app::Knob;
+    use crate::core::audio::speed::{MAX_SPEED, MIN_SPEED, SPEED_STEP};
+    let Some(drag) = app.knob_drag.filter(|drag| drag.moved) else {
+        return;
+    };
+    let (min, max, step, value, low, high, label) = match drag.knob {
+        Knob::Speed => {
+            let speed = app.config.playback_speed;
+            (
+                MIN_SPEED,
+                MAX_SPEED,
+                SPEED_STEP,
+                speed,
+                "0.5x",
+                "2.0x",
+                format!("{speed:.2}x"),
+            )
+        }
+        Knob::Volume => {
+            let volume = app.config.volume;
+            let step = input::VOLUME_DRAG_STEP;
+            (
+                0.0,
+                1.0,
+                step,
+                volume,
+                "0%",
+                "100%",
+                format!("{:.0}%", volume * 100.0),
+            )
+        }
+    };
+    if app.mobile {
+        let title = match drag.knob {
+            Knob::Speed => "скорость",
+            Knob::Volume => "громкость",
+        };
+        draw_knob_popup(
+            frame,
+            area,
+            title,
+            (value - min) / (max - min),
+            low,
+            high,
+            &label,
+        );
+        return;
+    }
+    let cells_of = |v: f32| ((v - min) / step).round() as i32;
+    let track = cells_of(max) + 1;
+    let left = format!(" {low} ");
+    let right = format!(" {high}  {label} ");
+    let total = left.chars().count() as i32 + track + right.chars().count() as i32;
+    if total > i32::from(area.width) || drag.row >= area.bottom() {
+        return;
+    }
+    // Where the track starts so that the value the drag began at sits under the pointer.
+    let track_x = i32::from(drag.col) - cells_of(drag.start);
+    let x = (track_x - left.chars().count() as i32)
+        .clamp(i32::from(area.x), i32::from(area.right()) - total) as u16;
+    let thumb = cells_of(value).clamp(0, track - 1);
+    let dim = Style::default().fg(Color::Rgb(70, 76, 90));
+    let fill = Style::default().fg(Color::Cyan);
+    let mut spans = vec![Span::styled(left, dim)];
+    spans.push(Span::styled("━".repeat(thumb as usize), fill));
+    spans.push(Span::styled(
+        "●",
+        Style::default()
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD),
+    ));
+    spans.push(Span::styled("─".repeat((track - thumb - 1) as usize), dim));
+    spans.push(Span::styled(format!(" {high}  "), dim));
+    spans.push(Span::styled(
+        format!("{label} "),
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    ));
+    let rect = Rect::new(x, drag.row, total as u16, 1);
+    frame.render_widget(ratatui::widgets::Clear, rect);
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(Style::default().bg(Color::Rgb(18, 20, 26))),
+        rect,
+    );
+}
+
+/// Phone: while a knob is dragged, its value shows big in the middle of the screen.
+fn draw_knob_popup(
+    frame: &mut Frame,
+    area: Rect,
+    title: &str,
+    fraction: f32,
+    low: &str,
+    high: &str,
+    label: &str,
+) {
+    use ratatui::widgets::{Block, BorderType};
+    let width = area.width.saturating_sub(6).min(42);
+    if width < 20 || area.height < 8 {
+        return;
+    }
+    let rect = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + area.height / 2 - 3,
+        width,
+        7,
+    );
+    let panel = Style::default().bg(Color::Rgb(20, 23, 30));
+    frame.render_widget(Clear, rect);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::Rgb(70, 78, 96)))
+        .style(panel);
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    let dim = Style::default().fg(Color::Rgb(128, 138, 156));
+    let track = usize::from(
+        inner
+            .width
+            .saturating_sub(4 + (low.chars().count() + high.chars().count()) as u16),
+    );
+    let thumb = ((fraction.clamp(0.0, 1.0) * (track.saturating_sub(1)) as f32).round() as usize)
+        .min(track.saturating_sub(1));
+    let bar = Line::from(vec![
+        Span::styled(format!("{low} "), dim),
+        Span::styled("━".repeat(thumb), Style::default().fg(Color::Cyan)),
+        Span::styled(
+            "●",
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            "─".repeat(track.saturating_sub(thumb + 1)),
+            Style::default().fg(Color::Rgb(66, 72, 86)),
+        ),
+        Span::styled(format!(" {high}"), dim),
+    ]);
+    let lines = vec![
+        Line::from(Span::styled(
+            title.to_owned(),
+            dim.add_modifier(mobile_view::SMALL),
+        )),
+        Line::from(Span::styled(
+            label.to_owned(),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        bar,
+    ];
+    frame.render_widget(
+        Paragraph::new(lines).alignment(ratatui::layout::Alignment::Center),
+        Rect::new(
+            inner.x,
+            inner.y + u16::from(inner.height > 4),
+            inner.width,
+            inner.height,
+        ),
+    );
 }
