@@ -137,9 +137,11 @@ impl Login {
             }
             Self::File(path, user) => StoredSession::Cookies(CookieJar::read(&path, user)?),
             Self::Restore(dir) => {
-                let Some(stored) = SecretStore::new(&dir)
-                    .load()
-                    .map_err(|_| "Не удалось восстановить сессию YouTube")?
+                let Some(stored) = SecretStore::new(&dir).load().map_err(|_error| {
+                    #[cfg(target_os = "android")]
+                    crate::app::android_log(&format!("account: restore failed: {_error}"));
+                    "Не удалось восстановить сессию YouTube"
+                })?
                 else {
                     return Ok(None);
                 };
@@ -225,7 +227,8 @@ impl App {
     pub(super) fn restore_ytm_account(&mut self) {
         let dir = crate::config::app_data_dir();
         self.ytm.account.directory = Some(dir.clone());
-        if cfg!(windows) || self.config.ytm_save_session {
+        // The phone always keeps its sign-in: it is the only way past YouTube's bot check there.
+        if cfg!(windows) || cfg!(target_os = "android") || self.config.ytm_save_session {
             self.start_ytm_login(Login::Restore(dir), false);
         }
     }
@@ -284,17 +287,24 @@ impl App {
         self.hitboxes.invalidate();
     }
 
+    fn keep_ytm_session(&self) -> bool {
+        cfg!(target_os = "android") || self.config.ytm_save_session
+    }
+
     fn save_ytm_session(&mut self) {
+        let keep = self.keep_ytm_session();
         let account = &mut self.ytm.account;
         if let Some(store) = account.store() {
             let result = if let Some(session) = account.session.stored() {
-                store.save(&session, self.config.ytm_save_session)
-            } else if !self.config.ytm_save_session {
+                store.save(&session, keep)
+            } else if !keep {
                 store.clear()
             } else {
                 Ok(())
             };
-            if result.is_err() {
+            if let Err(_error) = &result {
+                #[cfg(target_os = "android")]
+                crate::app::android_log(&format!("account: save failed: {_error}"));
                 account.status = Some("Не удалось обновить сохранённую сессию");
             }
         }
@@ -552,8 +562,15 @@ impl App {
                             self.ytm.account.session.take_secret_update();
                             self.save_ytm_session();
                         }
-                        Ok(None) => {}
-                        Err(message) => self.ytm.account.status = Some(message),
+                        Ok(None) => {
+                            #[cfg(target_os = "android")]
+                            crate::app::android_log("account: no saved session");
+                        }
+                        Err(message) => {
+                            #[cfg(target_os = "android")]
+                            crate::app::android_log(&format!("account: {message}"));
+                            self.ytm.account.status = Some(message);
+                        }
                     }
                 }
                 AccountEvent::Lists(video_id, Ok(lists)) if !lists.is_empty() => {

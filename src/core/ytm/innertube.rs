@@ -8,8 +8,20 @@ use std::time::Duration;
 
 const MAX_RESPONSE: u64 = 8 * 1024 * 1024;
 
+/// IP family for YouTube traffic. Audio links are tied to the address that asked for them; a
+/// phone with both IPv6 and IPv4 can ask over one and fetch over the other, and YouTube then
+/// answers 403. On Android everything YouTube goes over IPv4 so both ends match.
+pub fn ip_family() -> ureq::config::IpFamily {
+    if cfg!(target_os = "android") {
+        ureq::config::IpFamily::Ipv4Only
+    } else {
+        ureq::config::IpFamily::Any
+    }
+}
+
 pub fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
+        .ip_family(ip_family())
         .timeout_connect(Some(Duration::from_secs(5)))
         .timeout_global(Some(Duration::from_secs(10)))
         .max_redirects(0)

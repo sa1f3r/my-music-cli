@@ -10,6 +10,9 @@ use crate::core::types::*;
 use std::time::{Duration, Instant};
 
 const PREFETCH_TTL: Duration = Duration::from_secs(120);
+/// On a phone yt-dlp takes tens of seconds of CPU per track: the next one is prepared only
+/// this close to the end, so it never competes with the track the user just started.
+const PHONE_PREFETCH_LEAD_MS: u64 = 75_000;
 
 #[derive(Clone, Copy)]
 struct OpenIntent {
@@ -267,7 +270,30 @@ impl App {
             .is_some_and(|entry| self.transport.active_open == Some((request_id, entry.id)))
     }
 
+    /// Phone: the current track is far from its end, so a YouTube prefetch waits.
+    fn phone_prefetch_waits(&self) -> bool {
+        cfg!(target_os = "android")
+            && !self.snapshot.duration_ms.is_some_and(|duration| {
+                duration.saturating_sub(self.snapshot.position_ms) <= PHONE_PREFETCH_LEAD_MS
+            })
+    }
+
     pub(super) fn refresh_prefetch_near_eof(&mut self) {
+        if cfg!(target_os = "android")
+            && self.transport.prefetch.is_none()
+            && self.transport.prefetched.is_none()
+            && self.transport.resolving.is_none()
+            && self.snapshot.state == TransportState::Playing
+            && !self.phone_prefetch_waits()
+            && self
+                .queue
+                .next(self.config.repeat, true)
+                .and_then(|pos| self.queue.entry(pos))
+                .is_some_and(|entry| matches!(entry.source, QueueSource::Ytm(_)))
+        {
+            self.prime_next_track();
+            return;
+        }
         if self
             .transport
             .prefetched
@@ -386,6 +412,7 @@ impl App {
                                 && time.elapsed() < PREFETCH_TTL
                                 && resolved.url_is_fresh()
                         })
+                    || self.phone_prefetch_waits()
                 {
                     return;
                 }

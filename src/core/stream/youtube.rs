@@ -184,7 +184,19 @@ fn run_yt_dlp_with_auth(
         return Err("Сессия YouTube завершена".into());
     }
     let mut command = hidden_cmd(bin);
-    command.args(["--ignore-config", "--no-cache-dir", "--no-plugin-dirs"]);
+    command.args(["--ignore-config", "--no-plugin-dirs"]);
+    // On the phone the cache keeps the solved YouTube player challenge between runs: QuickJS
+    // takes many seconds to solve it again for every track. It lives in the app's own cache.
+    match launcher().and_then(|launcher| {
+        launcher
+            .env
+            .into_iter()
+            .find(|(key, _)| key == "TMPDIR")
+            .map(|(_, dir)| PathBuf::from(dir).join("yt-dlp"))
+    }) {
+        Some(cache) => command.arg("--cache-dir").arg(cache),
+        None => command.arg("--no-cache-dir"),
+    };
     let cookies = session.cookies().map(|jar| jar.export()).transpose()?;
     if let Some(cookies) = &cookies {
         command.arg("--cookies").arg(cookies.path());
@@ -528,6 +540,10 @@ fn yt_resolve(
         }
     }
 
+    #[cfg(target_os = "android")]
+    if let Some(error) = &direct_error {
+        crate::app::android_log(&format!("direct: {error}"));
+    }
     let helper = helper.filter(|_| !cfg!(target_os = "android") || session.cookies().is_some());
     let Some(bin) = helper else {
         if cfg!(target_os = "android") {
@@ -558,6 +574,10 @@ fn yt_resolve(
 
     if let Some(runtime) = find_js_runtime() {
         args.splice(0..0, ["--js-runtimes", runtime]);
+    }
+    // The link yt-dlp gets is played by the player itself: same IP family on both ends.
+    if cfg!(target_os = "android") {
+        args.insert(0, "--force-ipv4");
     }
     let out = run_yt_dlp_with_auth(&bin, &args, session)
         .map_err(|message| format!("Аудио трека недоступно. {message}"))?;
@@ -667,7 +687,10 @@ fn yt_download_helper(
         return Err("Некорректный ID YouTube".into());
     }
     let url = format!("https://music.youtube.com/watch?v={}", item.id);
-    let args = download_args(&tpl_str, &url);
+    let mut args = download_args(&tpl_str, &url);
+    if cfg!(target_os = "android") {
+        args.insert(0, "--force-ipv4".into());
+    }
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
 
     let output = run_yt_dlp_with_auth(bin, &args, session)?;
@@ -771,6 +794,7 @@ fn yt_download_direct(
     let part = downloaded.with_extension(format!("{}.part", audio.ext));
 
     let agent = ureq::Agent::config_builder()
+        .ip_family(innertube::ip_family())
         .timeout_global(Some(Duration::from_secs(60)))
         .user_agent(innertube::PLAYER_USER_AGENT)
         .http_status_as_error(false)

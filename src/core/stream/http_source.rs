@@ -22,6 +22,7 @@ pub struct RangeMediaSource {
 impl RangeMediaSource {
     pub fn open(url: String, headers: Vec<(String, String)>) -> io::Result<Self> {
         let agent = ureq::Agent::config_builder()
+            .ip_family(crate::core::ytm::innertube::ip_family())
             .timeout_connect(Some(Duration::from_secs(10)))
             .timeout_recv_response(Some(Duration::from_secs(15)))
             .timeout_recv_body(Some(Duration::from_secs(20)))
