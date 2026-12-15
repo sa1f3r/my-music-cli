@@ -50,6 +50,10 @@ object Native {
 
     external fun nowPlaying(): String?
     external fun save()
+    /** Pause (false) or resume (true): audio focus, never a toggle. */
+    external fun setPlaying(playing: Boolean)
+    /** Play quietly while another app speaks briefly. */
+    external fun duck(ducked: Boolean)
     external fun stop()
     external fun finished(): String?
 

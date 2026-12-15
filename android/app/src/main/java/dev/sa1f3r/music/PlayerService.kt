@@ -24,8 +24,11 @@ import androidx.media.app.NotificationCompat.MediaStyle
 
 /**
  * Keeps the player alive in the background and connects it to Android: media notification,
- * lock screen and headset buttons, audio focus (calls pause the music) and pausing when
- * headphones are unplugged. Commands go to the player as the same keys as on the PC.
+ * lock screen and headset buttons, audio focus and pausing when headphones are unplugged.
+ *
+ * Audio focus: a short sound (a voice message) makes the music quiet and then loud again; a
+ * call pauses it; another app taking the sound for good (TikTok, a video) pauses it, and the
+ * music comes back once that app is silent again.
  */
 class PlayerService : Service() {
     private lateinit var session: MediaSessionCompat
@@ -34,10 +37,14 @@ class PlayerService : Service() {
     private var last: Native.Playing? = null
     private var focus: AudioFocusRequest? = null
     private var pausedByFocus = false
+    private var ducked = false
+    /** Paused because another app took the sound for good: resume once it is silent. */
+    private var waitingSince = 0L
+    private var silentPolls = 0
 
     private val noisy = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            if (last?.playing == true) Native.key(" ", 0)
+            Native.setPlaying(false)
         }
     }
 
@@ -48,6 +55,7 @@ class PlayerService : Service() {
                 return
             }
             update(Native.playing())
+            resumeWhenSilent()
             handler.postDelayed(this, 500)
         }
     }
@@ -78,22 +86,39 @@ class PlayerService : Service() {
     }
 
     private fun toggleIf(playing: Boolean) {
-        if ((last?.playing == true) == playing) Native.key(" ", 0)
+        if ((last?.playing == true) == playing) Native.setPlaying(!playing)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_PREV -> Native.key("p", 0)
-            ACTION_TOGGLE -> Native.key(" ", 0)
+            ACTION_TOGGLE -> Native.setPlaying(last?.playing != true)
             ACTION_NEXT -> Native.key("n", 0)
         }
         return START_STICKY
     }
 
+    private fun resumeWhenSilent() {
+        if (waitingSince == 0L) return
+        if (System.currentTimeMillis() - waitingSince > 30 * 60 * 1000L) {
+            waitingSince = 0L
+            return
+        }
+        // The player's own stream stops while paused, so any music still heard is another app's.
+        silentPolls = if (audio.isMusicActive) 0 else silentPolls + 1
+        if (silentPolls >= 3) {
+            waitingSince = 0L
+            if (requestFocus()) Native.setPlaying(true)
+        }
+    }
+
     private fun update(now: Native.Playing?) {
         val prev = last
         last = now
-        if (now?.playing == true && prev?.playing != true) requestFocus()
+        if (now?.playing == true && prev?.playing != true) {
+            waitingSince = 0L
+            requestFocus()
+        }
         if (now == prev) return
         if (now != null && (prev == null || prev.title != now.title || prev.artist != now.artist || prev.durationMs != now.durationMs)) {
             session.setMetadata(
@@ -123,7 +148,7 @@ class PlayerService : Service() {
         }
     }
 
-    private fun requestFocus() {
+    private fun requestFocus(): Boolean {
         val req = focus ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
             .setAudioAttributes(
                 AudioAttributes.Builder()
@@ -131,23 +156,47 @@ class PlayerService : Service() {
                     .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                     .build(),
             )
-            .setOnAudioFocusChangeListener { change ->
-                when (change) {
-                    AudioManager.AUDIOFOCUS_LOSS, AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
-                        if (last?.playing == true) {
-                            pausedByFocus = change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
-                            Native.key(" ", 0)
-                        }
-                    }
-                    AudioManager.AUDIOFOCUS_GAIN -> {
-                        if (pausedByFocus && last?.playing != true) Native.key(" ", 0)
-                        pausedByFocus = false
-                    }
-                }
-            }
+            .setWillPauseWhenDucked(false)
+            .setOnAudioFocusChangeListener { change -> onFocus(change) }
             .build()
         focus = req
-        audio.requestAudioFocus(req)
+        return audio.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+    }
+
+    private fun onFocus(change: Int) {
+        when (change) {
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT, AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                if (last?.playing != true) return
+                if (audio.mode == AudioManager.MODE_NORMAL) {
+                    // A voice message or a notification: keep playing, quietly.
+                    ducked = true
+                    Native.duck(true)
+                } else {
+                    // A call: pause, and play again when it ends.
+                    pausedByFocus = true
+                    Native.setPlaying(false)
+                }
+            }
+            AudioManager.AUDIOFOCUS_LOSS -> {
+                if (ducked) {
+                    ducked = false
+                    Native.duck(false)
+                }
+                if (last?.playing == true) {
+                    Native.setPlaying(false)
+                    waitingSince = System.currentTimeMillis()
+                    silentPolls = 0
+                }
+            }
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                if (ducked) {
+                    ducked = false
+                    Native.duck(false)
+                }
+                if (pausedByFocus) Native.setPlaying(true)
+                pausedByFocus = false
+            }
+        }
     }
 
     private fun openApp(): PendingIntent = PendingIntent.getActivity(
@@ -184,11 +233,16 @@ class PlayerService : Service() {
             .build()
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        // Swiping the app away keeps the music if it plays, like any player.
-        if (last?.playing != true) {
-            Native.save()
-            stopSelf()
-        }
+        // Swiping the app away from recent apps closes the player completely.
+        Native.save()
+        Native.stop()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+        // Let the player write its settings, then end the process (and any yt-dlp it runs).
+        Thread {
+            Thread.sleep(700)
+            android.os.Process.killProcess(android.os.Process.myPid())
+        }.start()
     }
 
     override fun onDestroy() {

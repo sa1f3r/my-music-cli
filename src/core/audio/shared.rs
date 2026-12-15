@@ -283,6 +283,16 @@ impl SharedOutput {
     pub fn info(&self) -> &OutputFormatInfo {
         &self.info
     }
+
+    /// Starts or stops the device stream itself (the phone stops it while paused, so Android
+    /// sees the player as silent and other apps' sound can be detected).
+    pub fn set_running(&self, running: bool) {
+        let _ = if running {
+            self._stream.play()
+        } else {
+            self._stream.pause()
+        };
+    }
 }
 
 struct CallbackState {

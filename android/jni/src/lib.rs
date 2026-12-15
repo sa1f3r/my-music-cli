@@ -3,8 +3,8 @@
 
 use crossterm::event::KeyModifiers;
 use jni_sys::{
-    JNI_ERR, JNI_FALSE, JNI_TRUE, JNI_VERSION_1_6, JNIEnv, JavaVM, jbyteArray, jclass, jint,
-    jintArray, jlong, jobject, jsize, jstring,
+    JNI_ERR, JNI_FALSE, JNI_TRUE, JNI_VERSION_1_6, JNIEnv, JavaVM, jboolean, jbyteArray, jclass,
+    jint, jintArray, jlong, jobject, jsize, jstring,
 };
 use std::ffi::c_void;
 use std::sync::Mutex;
@@ -259,6 +259,24 @@ pub unsafe extern "system" fn Java_dev_sa1f3r_music_Native_nowPlaying(
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_sa1f3r_music_Native_save(_env: *mut JNIEnv, _class: jclass) {
     with_engine(Engine::save);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_sa1f3r_music_Native_setPlaying(
+    _env: *mut JNIEnv,
+    _class: jclass,
+    playing: jboolean,
+) {
+    with_engine(|e| e.set_playing(playing != 0));
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_sa1f3r_music_Native_duck(
+    _env: *mut JNIEnv,
+    _class: jclass,
+    ducked: jboolean,
+) {
+    with_engine(|e| e.duck(ducked != 0));
 }
 
 #[unsafe(no_mangle)]

@@ -579,8 +579,16 @@ fn yt_resolve(
     if cfg!(target_os = "android") {
         args.insert(0, "--force-ipv4");
     }
-    let out = run_yt_dlp_with_auth(&bin, &args, session)
-        .map_err(|message| format!("Аудио трека недоступно. {message}"))?;
+    let started = std::time::Instant::now();
+    let out = run_yt_dlp_with_auth(&bin, &args, session);
+    #[cfg(target_os = "android")]
+    crate::app::android_log(&format!(
+        "yt-dlp: {} in {} ms",
+        if out.is_ok() { "resolved" } else { "failed" },
+        started.elapsed().as_millis()
+    ));
+    let _ = started;
+    let out = out.map_err(|message| format!("Аудио трека недоступно. {message}"))?;
 
     let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) else {
         return Err("Некорректный JSON от yt-dlp".into());

@@ -232,6 +232,7 @@ fn merge_config_changes(saved: &mut AppConfig, previous: &AppConfig, current: &A
         playback_speed,
         speed_changes_pitch,
         download_mp3,
+        ytm_save_session,
     );
     let current_output = (&current.audio_device, current.output_mode);
     let previous_output = (&previous.audio_device, previous.output_mode);
@@ -298,7 +299,9 @@ fn resolve_startup_library_at(
             Err(message) => StartupLibrary::NeedsPicker(Some(message)),
         };
     }
-    if let Some(cwd) = cwd
+    // On the phone the working directory is the storage root, which always holds music:
+    // taking it would replace the folder the user chose on every start.
+    if let Some(cwd) = cwd.filter(|_| !cfg!(target_os = "android"))
         && dir_contains_audio(cwd) == AudioProbe::Found
         && let Ok(roots) = normalize_roots(&[cwd])
     {

@@ -20,7 +20,7 @@ use shared::{OutputSharedState, SharedOutput, TransitionStatus};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const BLOCK_FRAMES: usize = 256;
 pub const MAX_CHANNELS: usize = 2;
@@ -64,6 +64,17 @@ enum ActiveOutput {
 }
 
 impl ActiveOutput {
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    fn set_running(&self, running: bool) {
+        match self {
+            Self::Shared(s) => s.set_running(running),
+            #[cfg(windows)]
+            Self::Exclusive(_) => {}
+            #[cfg(test)]
+            Self::Simulated(_) => {}
+        }
+    }
+
     fn info(&self) -> &OutputFormatInfo {
         match self {
             Self::Shared(s) => s.info(),
@@ -401,6 +412,9 @@ fn run_control_loop(
     let mut active_request_id = 0;
     let mut generation: u64 = 1;
     let mut playing = false;
+    // Phone: the device stream stops after a short silence on pause and starts again on play.
+    let mut stream_running = true;
+    let mut idle_since: Option<Instant> = None;
     let mut active_track_id: Option<TrackId> = None;
     let mut last_reported_ended_gen: u64 = 0;
 
@@ -419,6 +433,25 @@ fn run_control_loop(
     };
 
     loop {
+        if cfg!(target_os = "android") {
+            if playing {
+                idle_since = None;
+                if !stream_running {
+                    if let Some(output) = &output {
+                        output.set_running(true);
+                    }
+                    stream_running = true;
+                }
+            } else if stream_running
+                && idle_since.get_or_insert_with(Instant::now).elapsed()
+                    > Duration::from_millis(600)
+            {
+                if let Some(output) = &output {
+                    output.set_running(false);
+                }
+                stream_running = false;
+            }
+        }
         // Forward any ICY stream title updates from live radio
         while let Ok(title) = icy_rx.try_recv() {
             let _ = evt_tx.send(AudioEvent::StreamMetadata { title });
@@ -561,6 +594,8 @@ fn run_control_loop(
                             // Drop the old callback before changing its generation or position.
                             out_info = opened.output.info().clone();
                             output = Some(opened.output);
+                            stream_running = true;
+                            idle_since = None;
                             prod = opened.pcm;
                             generation += 1;
                             shared
@@ -614,6 +649,8 @@ fn run_control_loop(
                                         out_info = restored.output.info().clone();
                                         prod = restored.pcm;
                                         output = Some(restored.output);
+                                        stream_running = true;
+                                        idle_since = None;
                                         analysis = Some(restored.analysis);
                                         generation += 1;
                                         shared

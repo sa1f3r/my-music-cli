@@ -638,6 +638,26 @@ impl App {
         }
     }
 
+    /// Pause or resume without toggling (the phone's audio focus).
+    pub fn set_playing(&mut self, playing: bool) {
+        match (playing, self.snapshot.state) {
+            (false, TransportState::Playing) | (true, TransportState::Paused) => {
+                self.toggle_pause()
+            }
+            _ => {}
+        }
+    }
+
+    /// Plays quietly while another app speaks briefly (a voice message), then back to normal.
+    pub fn set_ducked(&mut self, ducked: bool) {
+        let volume = if ducked {
+            self.config.volume * 0.15
+        } else {
+            self.config.volume
+        };
+        let _ = self.audio.cmd_tx.send(AudioCommand::SetVolume(volume));
+    }
+
     pub fn toggle_pause(&mut self) {
         match self.snapshot.state {
             TransportState::Playing => {
