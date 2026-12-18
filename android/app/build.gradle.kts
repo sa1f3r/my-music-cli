@@ -12,8 +12,8 @@ android {
         // getrandom() and friends used by the Rust engine need Android 9.
         minSdk = 28
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.3.1-android"
+        versionCode = 3
+        versionName = "0.4.0-preview.3"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }

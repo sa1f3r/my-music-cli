@@ -185,6 +185,11 @@ fn run_yt_dlp_with_auth(
     }
     let mut command = hidden_cmd(bin);
     command.args(["--ignore-config", "--no-plugin-dirs"]);
+    // yt-dlp enables only deno by default: hand it whatever runtime is installed, for every run
+    // (playback and downloads alike), or a signed-in run has no way to solve YouTube's challenge.
+    if let Some(runtime) = find_js_runtime() {
+        command.args(["--js-runtimes", runtime]);
+    }
     // On the phone the cache keeps the solved YouTube player challenge between runs: QuickJS
     // takes many seconds to solve it again for every track. It lives in the app's own cache.
     match launcher().and_then(|launcher| {
@@ -572,9 +577,6 @@ fn yt_resolve(
         url.as_str(),
     ];
 
-    if let Some(runtime) = find_js_runtime() {
-        args.splice(0..0, ["--js-runtimes", runtime]);
-    }
     // The link yt-dlp gets is played by the player itself: same IP family on both ends.
     if cfg!(target_os = "android") {
         args.insert(0, "--force-ipv4");

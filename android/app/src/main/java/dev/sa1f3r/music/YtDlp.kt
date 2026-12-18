@@ -17,8 +17,13 @@ object YtDlp {
     @Volatile
     private var started = false
 
-    /** Releases known to be broken for YouTube, and the one used in their place. */
-    private val BROKEN = setOf("2026.12.06")
+    /**
+     * The last release whose YouTube challenge solver (ejs 0.8) runs on the QuickJS that
+     * youtubedl-android ships. From 2026.12.06 on, yt-dlp bundles ejs 0.9, which that QuickJS
+     * can't run: every track then fails with "needs a JS runtime". Newer releases are replaced
+     * by this one until the library ships a newer QuickJS. Versions are YYYY.MM.DD[.build], so
+     * plain string order is release order.
+     */
     private const val FALLBACK = "2026.11.23"
 
     fun start(ctx: Context) {
@@ -53,7 +58,7 @@ object YtDlp {
             .joinToString(":") { File(packages, it).absolutePath + "/usr/lib" }
         val version = YoutubeDL.version(app)
         var script = File(base, "yt-dlp/yt-dlp")
-        if (version in BROKEN) {
+        if (version != null && version > FALLBACK) {
             script = fallback(app) ?: script
         }
         Log.i("music", "yt-dlp $version -> ${script.name}, ready: ${script.exists()}")

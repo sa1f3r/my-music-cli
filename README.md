@@ -4,7 +4,7 @@
 
 Есть и **мобильная версия для Android** (`android/`): тот же плеер, тот же код на Rust и та же консольная картинка, но под палец. Подробности в разделе [«Мобильная версия (Android)»](#мобильная-версия-android).
 
-**[⬇ Скачать APK для Android](https://github.com/sa1f3r/my-music-cli/releases/latest/download/my-music-cli-android-arm64.apk)** · [все версии](https://github.com/sa1f3r/my-music-cli/releases)
+**[⬇ Скачать APK для Android](https://github.com/sa1f3r/my-music-cli/releases/latest/download/my-music-cli-android-arm64.apk)** · **[⬇ Скачать для Windows](https://github.com/sa1f3r/my-music-cli/releases/latest/download/music-windows-x64.exe)** · [все версии](https://github.com/sa1f3r/my-music-cli/releases)
 
 ![music-cli demo](assets/demo.gif)
 
