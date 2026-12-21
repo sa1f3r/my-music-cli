@@ -1,4 +1,5 @@
 pub mod local;
+pub mod soundcloud;
 mod transport;
 pub mod ytm;
 pub mod ytm_account;
@@ -93,7 +94,7 @@ pub struct App {
     pub loaded_lyrics_track: Option<TrackId>,
     pub lyrics_scroll: usize,
     pub view_mode: PlayerView,
-    tab_views: [PlayerView; 3],
+    tab_views: [PlayerView; 4],
     pub zen_hands: bool,
 
     pub library_rx: Receiver<LibraryEvent>,
@@ -113,6 +114,7 @@ pub struct App {
     pub queue: QueueState,
     transport: Transport,
     pub ytm: YtmState,
+    pub sc: soundcloud::ScState,
     catalog_tx: Sender<CatalogRequest>,
     catalog_rx: Receiver<CatalogResponse>,
     resolve_tx: Sender<ResolveRequest>,
@@ -238,7 +240,7 @@ impl App {
             loaded_lyrics_track: None,
             lyrics_scroll: 0,
             view_mode: PlayerView::Split,
-            tab_views: [PlayerView::Split; 3],
+            tab_views: [PlayerView::Split; 4],
             library_rx: crossbeam_channel::never(),
             scan_cancel: Arc::new(AtomicBool::new(false)),
             scanning: false,
@@ -254,6 +256,7 @@ impl App {
             queue: QueueState::default(),
             transport: Transport::default(),
             ytm: YtmState::default(),
+            sc: soundcloud::ScState::new(),
             catalog_tx,
             catalog_rx,
             resolve_tx,
@@ -375,6 +378,7 @@ impl App {
         while let Ok(response) = self.catalog_rx.try_recv() {
             self.handle_catalog(response);
         }
+        self.poll_soundcloud();
         while let Ok(response) = self.resolve_rx.try_recv() {
             self.handle_resolve(response);
         }
@@ -972,6 +976,7 @@ impl App {
         match self.active_tab {
             SourceTab::Local => self.local.search(),
             SourceTab::YouTube => &self.ytm.search,
+            SourceTab::SoundCloud => &self.sc.search,
             SourceTab::Radio => &self.radio_search,
         }
     }
@@ -980,6 +985,7 @@ impl App {
         match self.active_tab {
             SourceTab::Local => self.local.search_mut(),
             SourceTab::YouTube => &mut self.ytm.search,
+            SourceTab::SoundCloud => &mut self.sc.search,
             SourceTab::Radio => &mut self.radio_search,
         }
     }
@@ -1011,6 +1017,7 @@ impl App {
         match self.active_tab {
             SourceTab::Local => self.play_selected(),
             SourceTab::YouTube => self.submit_ytm_search(),
+            SourceTab::SoundCloud => self.submit_sc_search(),
             SourceTab::Radio => {
                 let q = self.search_field().as_str().trim().to_string();
                 self.radio_busy = true;
@@ -1025,6 +1032,7 @@ impl App {
         match self.active_tab {
             SourceTab::Local => self.play_selected(),
             SourceTab::YouTube => self.ytm_activate(),
+            SourceTab::SoundCloud => self.sc_play_selected(),
             SourceTab::Radio => {
                 if let Some(st) = self.radio_stations.get(self.radio_selected).cloned() {
                     let tid = hash_str(&format!("radio:{}", st.uuid));
@@ -1074,6 +1082,11 @@ impl App {
     /// `D`: downloads the YouTube track that is playing now (from any tab or view); with nothing
     /// from YouTube playing, falls back to the card selected in the YouTube tab.
     pub fn download_selected_yt(&mut self) {
+        // The SoundCloud list saves the row it points at.
+        if self.active_tab == SourceTab::SoundCloud && self.view_mode == PlayerView::Split {
+            self.sc_download_selected();
+            return;
+        }
         let playing = self
             .queue
             .current()
@@ -1103,8 +1116,11 @@ impl App {
         if self.yt_downloading.contains(&item.id) {
             return;
         }
-        // Android downloads the player's own stream: no yt-dlp there.
-        if !self.ytm.capabilities.helper && !cfg!(target_os = "android") {
+        // Android downloads the player's own stream: no yt-dlp there; SoundCloud needs none.
+        if !self.ytm.capabilities.helper
+            && !cfg!(target_os = "android")
+            && !crate::core::soundcloud::is_soundcloud(&item)
+        {
             self.set_status("Для скачивания нужен yt-dlp: открой вкладку YouTube (2) и нажми I");
             return;
         }
@@ -1156,6 +1172,13 @@ impl App {
         } else {
             self.ytm.lame_error = Some("Установщик занят. Попробуй ещё раз".into());
         }
+    }
+
+    /// `L` or the switch: covers ↔ text on the YouTube and SoundCloud tabs.
+    pub fn toggle_stream_view(&mut self) {
+        self.config.stream_view = self.config.stream_view.toggle();
+        self.hitboxes.invalidate();
+        self.persist_config();
     }
 
     pub fn toggle_download_format(&mut self) {
@@ -1316,6 +1339,7 @@ impl App {
         match self.active_tab {
             SourceTab::Local => self.move_selection(delta),
             SourceTab::YouTube => self.ytm_move_grid(0, delta),
+            SourceTab::SoundCloud => self.sc_move_rows(delta),
             SourceTab::Radio => {
                 if !self.radio_stations.is_empty() {
                     let max_i = self.radio_stations.len() - 1;
@@ -1332,15 +1356,16 @@ impl App {
         let len = match self.active_tab {
             SourceTab::Local => self.local_rows.len(),
             SourceTab::Radio => self.radio_stations.len(),
+            SourceTab::SoundCloud => self.sc.tracks.len(),
             SourceTab::YouTube => {
                 self.ytm_move_grid(0, delta);
                 return;
             }
         };
-        let scroll = if self.active_tab == SourceTab::Local {
-            &mut self.list_scroll
-        } else {
-            &mut self.radio_scroll
+        let scroll = match self.active_tab {
+            SourceTab::Local => &mut self.list_scroll,
+            SourceTab::SoundCloud => &mut self.sc.scroll,
+            _ => &mut self.radio_scroll,
         };
         *scroll = scroll
             .saturating_add_signed(delta)
@@ -1357,6 +1382,13 @@ impl App {
                 }
             }
             SourceTab::YouTube => {}
+            SourceTab::SoundCloud => {
+                let idx = self.sc.scroll + row;
+                if idx < self.sc.tracks.len() {
+                    self.sc.selected = idx;
+                    self.sc_play_selected();
+                }
+            }
             SourceTab::Radio => {
                 let idx = self.radio_scroll + row;
                 if idx < self.radio_stations.len() {

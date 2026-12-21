@@ -142,7 +142,8 @@ fn draw_source_header(frame: &mut Frame, app: &mut App, area: Rect) {
     let tabs = [
         (SourceTab::Local, "1 локальные", 0),
         (SourceTab::YouTube, "2 youtube", 14),
-        (SourceTab::Radio, "3 радио", 26),
+        (SourceTab::SoundCloud, "3 soundcloud", 26),
+        (SourceTab::Radio, "4 радио", 41),
     ];
     for (tab, label, offset) in tabs {
         let rect = Rect::new(
@@ -172,11 +173,14 @@ fn draw_source_header(frame: &mut Frame, app: &mut App, area: Rect) {
             "Загрузка…".into()
         }
         SourceTab::YouTube => app.ytm.current.grid_len().to_string(),
+        SourceTab::SoundCloud if app.sc.busy && app.sc.tracks.is_empty() => "Загрузка…".into(),
+        SourceTab::SoundCloud if app.sc.has_more() => format!("{}+", app.sc.tracks.len()),
+        SourceTab::SoundCloud => app.sc.tracks.len().to_string(),
         SourceTab::Radio if app.radio_busy => "Загрузка…".into(),
         SourceTab::Radio => app.radio_stations.len().to_string(),
     };
     let width = icons::cells(&count);
-    if area.width >= 35_u16.saturating_add(width) {
+    if area.width >= 50_u16.saturating_add(width) {
         let rect = Rect::new(area.right() - width, area.y, width, area.height);
         frame.render_widget(Paragraph::new(count).style(dim), rect);
     }
@@ -263,7 +267,7 @@ fn draw_help_overlay(frame: &mut Frame, area: Rect, tab: SourceTab) {
         if tab == SourceTab::YouTube {
             Line::from("  F1–F4  Главная / Навигатор / Библиотека / Лайки")
         } else {
-            Line::from("  1 / 2 / 3         локальные / youtube / радио")
+            Line::from("  1 / 2 / 3 / 4     локальные / youtube / soundcloud / радио")
         },
         Line::from("  enter / 2×клик    воспроизвести выбранный трек"),
         Line::from("  space             пауза / продолжить"),
@@ -280,7 +284,8 @@ fn draw_help_overlay(frame: &mut Frame, area: Rect, tab: SourceTab) {
         Line::from("  клик по «вид»     сменить вид плеера"),
         Line::from("  v / g / e         обложка · ASCII/Pixel/HD · визуализатор"),
         Line::from("  h / р              руки в Zen с обложкой по центру"),
-        Line::from("  d / b / i         скачать играющий трек youtube / ★ радио / yt-dlp"),
+        Line::from("  d / b / i         скачать трек youtube / soundcloud / ★ радио / yt-dlp"),
+        Line::from("  l                 youtube и soundcloud: обложки / текстом"),
         #[cfg(windows)]
         Line::from("  o                 настройки (выбор ЦАП / WASAPI Shared & Exclusive)"),
         #[cfg(not(windows))]

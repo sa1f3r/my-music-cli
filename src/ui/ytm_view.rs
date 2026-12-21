@@ -1,6 +1,6 @@
 use crate::app::App;
 use crate::core::art::AsciiFrame;
-use crate::core::types::CoverMode;
+use crate::core::types::{CoverMode, StreamView};
 use crate::core::ytm::model::{BrowseTarget, YtmItem};
 use crate::core::ytm::thumbnails::{LARGE_SIDE, SMALL_SIDE};
 use crate::ui::art_widget::AsciiFrameWidget;
@@ -50,13 +50,27 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         centered(search, area.width.saturating_mul(55) / 100),
     );
     let search_rect = centered(search, area.width.saturating_mul(55) / 100);
-    if search.right().saturating_sub(search_rect.right()) >= 15 && search.height >= 2 {
+    let margin = search.right().saturating_sub(search_rect.right());
+    let collections = margin >= 15 && search.height >= 2;
+    if collections {
         let rect = Rect::new(search.right() - 15, search.y + 1, 15, 1);
         frame.render_widget(
             Paragraph::new("F5 Коллекции").style(Style::new().fg(ACCENT)),
             rect,
         );
         app.hitboxes.add(rect, HitAction::YtmCollections);
+    }
+    // The covers / text switch: left of "F5 Коллекции", or under it when the corner is narrow.
+    let switch = cells(app.config.stream_view.label());
+    let (x, y) = if margin >= 15 + switch + 2 {
+        (search.right() - 15 - switch - 2, search.y + 1)
+    } else if collections {
+        (search.right() - 15, search.y + 2)
+    } else {
+        (search.right().saturating_sub(switch), search.y + 1)
+    };
+    if margin >= switch && search.height >= 3 {
+        draw_view_switch(frame, app, Rect::new(x, y, switch, 1));
     }
     if home {
         draw_wave(frame, app, centered(hero, 24));
@@ -117,9 +131,20 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         );
         app.hitboxes.add(link, HitAction::YtmOpenSettings);
         app.ytm.thumbnails.visible(&[], &[], false);
+    } else if app.config.stream_view == StreamView::List {
+        draw_rows(frame, app, grid);
     } else {
         draw_grid(frame, app, grid);
     }
+}
+
+/// The covers / text switch; shows the current view, a click (or `L`) flips it.
+pub fn draw_view_switch(frame: &mut Frame, app: &mut App, rect: Rect) {
+    frame.render_widget(
+        Paragraph::new(app.config.stream_view.label()).style(Style::new().fg(ACCENT)),
+        rect,
+    );
+    app.hitboxes.add(rect, HitAction::StreamView);
 }
 
 fn centered(area: Rect, width: u16) -> Rect {
@@ -241,32 +266,84 @@ fn draw_action(
     app.hitboxes.add(rect, action);
 }
 
+/// Card layout for an area: how many fit, how big, and whether covers show at all.
+struct Cards {
+    large: bool,
+    columns: u16,
+    slot: u16,
+    show_art: bool,
+    cover_height: u16,
+    card_height: u16,
+    stride: u16,
+    rows: u16,
+    grid: Rect,
+}
+
+impl Cards {
+    fn new(area: Rect) -> Self {
+        let large = area.width >= 100 && area.height >= 21;
+        let side = if large { LARGE_SIDE } else { SMALL_SIDE };
+        let columns = (area.width / 15).clamp(1, 5);
+        let slot = (area.width / columns).min(24);
+        let show_art = area.height >= 6 && slot > side;
+        let cover_height = if show_art { side / 2 } else { 0 };
+        let card_height = cover_height + 2;
+        let stride = card_height + u16::from(show_art);
+        Self {
+            large,
+            columns,
+            slot,
+            show_art,
+            cover_height,
+            card_height,
+            stride,
+            rows: area.height.saturating_add(u16::from(show_art)) / stride,
+            grid: centered(area, slot * columns),
+        }
+    }
+
+    /// Card `index` (counted from the first visible one): its whole rect and its cover.
+    fn place(&self, index: usize) -> (Rect, Rect) {
+        let columns = usize::from(self.columns);
+        let rect = Rect::new(
+            self.grid.x + (index % columns) as u16 * self.slot,
+            self.grid.y + (index / columns) as u16 * self.stride,
+            self.slot.saturating_sub(1),
+            self.card_height,
+        );
+        let cover = centered(
+            Rect {
+                height: self.cover_height,
+                ..rect
+            },
+            self.cover_height * 2,
+        );
+        (rect, cover)
+    }
+}
+
+/// First visible row so that the selected row shows.
+fn scrolled(scroll: usize, selected_row: usize, rows: usize, total_rows: usize) -> usize {
+    scroll
+        .min(total_rows.saturating_sub(rows))
+        .clamp((selected_row + 1).saturating_sub(rows), selected_row)
+}
+
 fn draw_grid(frame: &mut Frame, app: &mut App, area: Rect) {
-    let large = area.width >= 100 && area.height >= 21;
-    let side = if large { LARGE_SIDE } else { SMALL_SIDE };
-    let columns = (area.width / 15).clamp(1, 5);
-    let slot = (area.width / columns).min(24);
-    let show_art = area.height >= 6 && slot > side;
-    let cover_height = if show_art { side / 2 } else { 0 };
-    let card_height = cover_height + 2;
-    let stride = card_height + u16::from(show_art);
-    let rows = area.height.saturating_add(u16::from(show_art)) / stride;
-    let grid = centered(area, slot * columns);
-    let columns = usize::from(columns);
+    let layout = Cards::new(area);
+    let show_art = layout.show_art;
+    let columns = usize::from(layout.columns);
     let current = &mut app.ytm.current;
     let count = current.grid_len();
     let total_rows = count.div_ceil(columns);
     let selected_row = current.grid_index() / columns;
-    let rows = usize::from(rows);
+    let rows = usize::from(layout.rows);
     current.grid_columns = columns;
     if rows == 0 || count == 0 {
         app.ytm.thumbnails.visible(&[], &[], false);
         return;
     }
-    current.grid_scroll = current
-        .grid_scroll
-        .min(total_rows.saturating_sub(rows))
-        .clamp((selected_row + 1).saturating_sub(rows), selected_row);
+    current.grid_scroll = scrolled(current.grid_scroll, selected_row, rows, total_rows);
     let start = current.grid_scroll * columns;
     let visible: Vec<_> = (start..(start + rows * columns).min(count))
         .map(|index| current.grid_card(index).unwrap())
@@ -289,7 +366,7 @@ fn draw_grid(frame: &mut Frame, app: &mut App, area: Rect) {
                 .flatten()
         })
         .collect();
-    let covers = app.ytm.thumbnails.visible(&urls, &nearby, large);
+    let covers = app.ytm.thumbnails.visible(&urls, &nearby, layout.large);
     let mut covers = covers.iter();
 
     for (index, (shelf, card)) in visible.into_iter().enumerate() {
@@ -299,23 +376,11 @@ fn draw_grid(frame: &mut Frame, app: &mut App, area: Rect) {
         } else {
             None
         };
-        let rect = Rect::new(
-            grid.x + (index % columns) as u16 * slot,
-            grid.y + (index / columns) as u16 * stride,
-            slot.saturating_sub(1),
-            card_height,
-        );
+        let (rect, cover) = layout.place(index);
         let selected = !current.wave_focused
             && !app.search_focused
             && current.shelf == shelf
             && current.card() == card;
-        let cover = centered(
-            Rect {
-                height: cover_height,
-                ..rect
-            },
-            cover_height * 2,
-        );
         let ready = app.graphics.enabled()
             && art.is_some_and(|art| {
                 app.graphics.request(PlacementRequest {
@@ -327,39 +392,243 @@ fn draw_grid(frame: &mut Frame, app: &mut App, area: Rect) {
                     angle: 0.0,
                 })
             });
+        let pending = app.ytm.account.pending_for(item);
         draw_card(
             frame,
-            item,
-            rect,
-            cover,
-            art.filter(|_| !ready).map(|art| &art.half_blocks),
-            selected,
-            ready,
-            app.ytm.account.pending_for(item),
+            Card {
+                title: item.title(),
+                subtitle: if pending {
+                    "Ожидает подтверждения…"
+                } else {
+                    item.subtitle()
+                },
+                glyph: if matches!(item, YtmItem::Track { .. }) {
+                    "♪"
+                } else {
+                    "▤"
+                },
+                area: rect,
+                cover,
+                art: art.filter(|_| !ready).map(|art| &art.half_blocks),
+                selected,
+                ready,
+            },
         );
         app.hitboxes.add(rect, HitAction::YtmCard(shelf, card));
     }
 }
 
-fn draw_card(
-    frame: &mut Frame,
-    item: &YtmItem,
+/// The text view of a YouTube page: one line per item, shelf titles between groups.
+fn draw_rows(frame: &mut Frame, app: &mut App, area: Rect) {
+    app.ytm.thumbnails.visible(&[], &[], false);
+    let current = &mut app.ytm.current;
+    current.grid_columns = 1;
+    let headers = current.page.shelves.len() > 1;
+    // (shelf, Some(card)) for an item, (shelf, None) for a shelf title.
+    let mut lines: Vec<(usize, Option<usize>)> = Vec::new();
+    for (shelf, row) in current.page.shelves.iter().enumerate() {
+        if row.items.is_empty() {
+            continue;
+        }
+        if headers && !row.title.is_empty() {
+            lines.push((shelf, None));
+        }
+        lines.extend((0..row.items.len()).map(|card| (shelf, Some(card))));
+    }
+    let rows = usize::from(area.height);
+    if rows == 0 || lines.is_empty() {
+        return;
+    }
+    let selected = lines
+        .iter()
+        .position(|&(shelf, card)| shelf == current.shelf && card == Some(current.card()))
+        .unwrap_or(0);
+    // A shelf title stays on screen with the first item under it.
+    let anchor = match lines.get(selected.wrapping_sub(1)) {
+        Some((_, None)) => selected - 1,
+        _ => selected,
+    };
+    current.grid_scroll = scrolled(current.grid_scroll, selected, rows, lines.len()).min(anchor);
+    let width = area.width;
+    for (row, &(shelf, card)) in lines
+        .iter()
+        .skip(current.grid_scroll)
+        .take(rows)
+        .enumerate()
+    {
+        let rect = Rect::new(area.x, area.y + row as u16, width, 1);
+        let shelf_row = &current.page.shelves[shelf];
+        let Some(card) = card else {
+            let style = Style::new().fg(DIM).add_modifier(Modifier::BOLD);
+            frame.render_widget(Paragraph::new(clip(&shelf_row.title, width, style)), rect);
+            continue;
+        };
+        let item = &shelf_row.items[card];
+        let is_selected = !current.wave_focused
+            && !app.search_focused
+            && current.shelf == shelf
+            && current.card() == card;
+        let glyph = if matches!(item, YtmItem::Track { .. }) {
+            "♪ "
+        } else {
+            "▤ "
+        };
+        let subtitle = if app.ytm.account.pending_for(item) {
+            "Ожидает подтверждения…"
+        } else {
+            item.subtitle()
+        };
+        let (title_style, sub_style, bg) = if is_selected {
+            (
+                Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+                Style::new().fg(Color::Rgb(130, 145, 170)),
+                Style::new().bg(Color::Rgb(28, 34, 46)),
+            )
+        } else {
+            (
+                Style::new().fg(Color::White),
+                Style::new().fg(DIM),
+                Style::new(),
+            )
+        };
+        let budget = width.saturating_sub(2);
+        let title = clip(item.title(), budget, title_style);
+        let used = cells(item.title()).min(budget);
+        let mut spans = vec![Span::styled(
+            if is_selected { "> " } else { glyph },
+            sub_style,
+        )];
+        spans.extend(title.spans);
+        let rest = budget.saturating_sub(used + 2);
+        if rest > 3 && !subtitle.is_empty() {
+            spans.push(Span::raw("  "));
+            spans.extend(clip(subtitle, rest, sub_style).spans);
+        }
+        frame.render_widget(Paragraph::new(Line::from(spans)).style(bg), rect);
+        app.hitboxes.add(rect, HitAction::YtmCard(shelf, card));
+    }
+}
+
+/// Covers view of the SoundCloud tab, with the same cards as YouTube.
+pub fn draw_sc_grid(frame: &mut Frame, app: &mut App, area: Rect) {
+    let layout = Cards::new(area);
+    let columns = usize::from(layout.columns);
+    let rows = usize::from(layout.rows);
+    let count = app.sc.tracks.len();
+    app.sc.columns = columns;
+    if rows == 0 || count == 0 {
+        app.sc.thumbnails.visible(&[], &[], false);
+        return;
+    }
+    let total_rows = count.div_ceil(columns);
+    app.sc.grid_scroll = scrolled(
+        app.sc.grid_scroll,
+        app.sc.selected / columns,
+        rows,
+        total_rows,
+    );
+    let start = app.sc.grid_scroll * columns;
+    let end = (start + rows * columns).min(count);
+    let art_of = |index: usize| {
+        layout
+            .show_art
+            .then(|| app.sc.tracks[index].artwork.as_deref())
+            .flatten()
+    };
+    let urls: Vec<&str> = (start..end).filter_map(art_of).collect();
+    let nearby: Vec<&str> = (end..(end + columns).min(count))
+        .chain(start.saturating_sub(columns)..start)
+        .filter_map(art_of)
+        .collect();
+    let covers = app.sc.thumbnails.visible(&urls, &nearby, layout.large);
+    let mut covers = covers.iter();
+    let playing = app
+        .queue
+        .current()
+        .filter(|entry| app.snapshot.track_id == Some(entry.track_id))
+        .and_then(|entry| match &entry.source {
+            crate::core::queue::QueueSource::Ytm(item) => Some(item.id.clone()),
+            _ => None,
+        });
+    for (slot, index) in (start..end).enumerate() {
+        let track = &app.sc.tracks[index];
+        let art = if art_of(index).is_some() {
+            covers.next().and_then(Option::as_deref)
+        } else {
+            None
+        };
+        let (rect, cover) = layout.place(slot);
+        let ready = app.graphics.enabled()
+            && art.is_some_and(|art| {
+                app.graphics.request(PlacementRequest {
+                    surface: Surface::Card(SC_SHELF, index),
+                    rect: cover,
+                    texture_key: art.id,
+                    source: RasterSource::Thumbnail(art.rgba.clone()),
+                    mode: CoverMode::StaticGlow,
+                    angle: 0.0,
+                })
+            });
+        let id = format!("{}{}", crate::core::soundcloud::ID_PREFIX, track.id);
+        let subtitle = if track.preview_only {
+            format!("превью 30с · {}", track.artist)
+        } else if app.yt_downloading.contains(&id) {
+            format!("↓… {}", track.artist)
+        } else if app.yt_downloaded.contains(&id) {
+            format!("✓ {}", track.artist)
+        } else if playing.as_deref() == Some(id.as_str()) {
+            format!("▶ {}", track.artist)
+        } else {
+            track.artist.clone()
+        };
+        draw_card(
+            frame,
+            Card {
+                title: &track.title,
+                subtitle: &subtitle,
+                glyph: "♪",
+                area: rect,
+                cover,
+                art: art.filter(|_| !ready).map(|art| &art.half_blocks),
+                selected: index == app.sc.selected && !app.search_focused,
+                ready,
+            },
+        );
+        app.hitboxes.add(rect, HitAction::ScCard(index));
+    }
+}
+
+/// `Surface::Card` shelf of SoundCloud cards (YouTube shelves are counted from 0).
+const SC_SHELF: usize = usize::MAX;
+
+struct Card<'a> {
+    title: &'a str,
+    subtitle: &'a str,
+    /// Shown in place of a cover that is missing or still loading.
+    glyph: &'a str,
     area: Rect,
     cover: Rect,
-    art: Option<&AsciiFrame>,
+    art: Option<&'a AsciiFrame>,
     selected: bool,
+    /// The cover is drawn as terminal graphics.
     ready: bool,
-    pending: bool,
-) {
+}
+
+fn draw_card(frame: &mut Frame, card: Card<'_>) {
+    let Card {
+        title,
+        subtitle,
+        glyph,
+        area,
+        cover,
+        art,
+        selected,
+        ready,
+    } = card;
     if !ready && !cover.is_empty() {
         if let Some(art) = art {
             frame.render_widget(AsciiFrameWidget { frame: art }, cover);
         } else {
-            let glyph = if matches!(item, YtmItem::Track { .. }) {
-                "♪"
-            } else {
-                "▤"
-            };
             let mut rows = vec![Line::default(); usize::from(cover.height)];
             rows[usize::from(cover.height / 2)] = Line::from(glyph);
             frame.render_widget(
@@ -380,16 +649,8 @@ fn draw_card(
     let meta = Rect::new(area.x, cover.bottom(), area.width, 2);
     frame.render_widget(
         Paragraph::new(vec![
-            clip(item.title(), area.width, title_style),
-            clip(
-                if pending {
-                    "Ожидает подтверждения…"
-                } else {
-                    item.subtitle()
-                },
-                area.width,
-                Style::new().fg(DIM),
-            ),
+            clip(title, area.width, title_style),
+            clip(subtitle, area.width, Style::new().fg(DIM)),
         ])
         .centered(),
         meta,
@@ -449,13 +710,93 @@ mod tests {
     }
 
     #[test]
+    fn text_view_lists_items_under_shelf_titles_and_walks_them_one_by_one() {
+        let (mut app, _, _) = App::for_test(AppConfig::default());
+        app.config.stream_view = StreamView::List;
+        let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        app.switch_tab(SourceTab::YouTube);
+        let shelf = |title: &str, prefix: &str| YtmShelf {
+            title: title.into(),
+            continuation: None,
+            items: (0..3)
+                .map(|card| {
+                    track(
+                        &format!("{prefix}ID{card:06}"),
+                        format!("{prefix} track {card}"),
+                        "Artist".into(),
+                        None,
+                        None,
+                        None,
+                    )
+                })
+                .collect(),
+        };
+        app.ytm.current.status = YtmShelfStatus::Ready;
+        app.ytm.current.page = YtmPage {
+            shelves: vec![shelf("Quick picks", "Quick"), shelf("Albums", "Album")],
+            ..YtmPage::default()
+        };
+        app.ytm.current.cards = vec![0, 0];
+        app.ytm.current.wave_focused = false;
+        let screen = draw(&mut terminal, &mut app);
+        for label in [
+            "≡ текст",
+            "Quick picks",
+            "Quick track 0",
+            "Albums",
+            "Album track 2",
+        ] {
+            assert!(screen.contains(label), "{label}");
+        }
+        fn rect(app: &App, action: HitAction) -> Rect {
+            app.hitboxes.target(&action).unwrap().rect
+        }
+        let (first, second) = (
+            rect(&app, HitAction::YtmCard(0, 0)),
+            rect(&app, HitAction::YtmCard(0, 1)),
+        );
+        assert_eq!(
+            (first.x, first.y + 1),
+            (second.x, second.y),
+            "one item per line"
+        );
+        assert_eq!(
+            rect(&app, HitAction::YtmCard(1, 0)).y,
+            first.y + 4,
+            "shelf title in between"
+        );
+        assert_eq!(app.ytm.current.grid_columns, 1);
+
+        // ↓ walks items one by one, across shelves.
+        for _ in 0..3 {
+            app.move_active_list(1);
+        }
+        assert_eq!((app.ytm.current.shelf, app.ytm.current.card()), (1, 0));
+        draw(&mut terminal, &mut app);
+        click(&mut app, HitAction::StreamView);
+        assert_eq!(app.config.stream_view, StreamView::Covers);
+        let screen = draw(&mut terminal, &mut app);
+        assert!(screen.contains("▦ обложки"));
+        let (a, b) = (
+            rect(&app, HitAction::YtmCard(0, 0)),
+            rect(&app, HitAction::YtmCard(0, 1)),
+        );
+        assert_eq!(a.y, b.y, "cards side by side again");
+    }
+
+    #[test]
     fn source_tabs_stay_in_place_and_home_renders_centered_controls_and_cover_grid() {
         for (width, height) in [(80, 24), (120, 36)] {
             let (mut app, _, _) = App::for_test(AppConfig::default());
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             let tabs = |app: &App| {
-                [SourceTab::Local, SourceTab::YouTube, SourceTab::Radio]
-                    .map(|tab| app.hitboxes.target(&HitAction::Tab(tab)).unwrap().rect)
+                [
+                    SourceTab::Local,
+                    SourceTab::YouTube,
+                    SourceTab::SoundCloud,
+                    SourceTab::Radio,
+                ]
+                .map(|tab| app.hitboxes.target(&HitAction::Tab(tab)).unwrap().rect)
             };
             draw(&mut terminal, &mut app);
             let split_tabs = tabs(&app);
@@ -464,12 +805,16 @@ mod tests {
                 [
                     Rect::new(0, 0, 11, 1),
                     Rect::new(14, 0, 9, 1),
-                    Rect::new(26, 0, 7, 1)
+                    Rect::new(26, 0, 12, 1),
+                    Rect::new(41, 0, 7, 1)
                 ]
             );
-            click(&mut app, HitAction::Tab(SourceTab::Radio));
-            draw(&mut terminal, &mut app);
-            assert_eq!(tabs(&app), split_tabs);
+            for tab in [SourceTab::SoundCloud, SourceTab::Radio] {
+                click(&mut app, HitAction::Tab(tab));
+                draw(&mut terminal, &mut app);
+                assert_eq!(app.active_tab, tab);
+                assert_eq!(tabs(&app), split_tabs);
+            }
             click(&mut app, HitAction::Tab(SourceTab::YouTube));
 
             app.ytm.current.status = YtmShelfStatus::Ready;
@@ -504,7 +849,8 @@ mod tests {
             for label in [
                 "1 локальные",
                 "2 youtube",
-                "3 радио",
+                "3 soundcloud",
+                "4 радио",
                 "поиск…",
                 "▶ Моя волна",
                 "Track 0",

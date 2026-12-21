@@ -52,6 +52,8 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     match app.active_tab {
         SourceTab::Local => draw_local(frame, app, body),
         SourceTab::YouTube => super::ytm_view::draw(frame, app, body),
+        // Not offered on the phone yet; the desktop list still works if reached.
+        SourceTab::SoundCloud => super::list_pane::draw(frame, app, body),
         SourceTab::Radio => draw_radio(frame, app, body),
     }
     draw_mini(frame, app, mini);
@@ -915,6 +917,7 @@ fn draw_player(frame: &mut Frame, app: &mut App, area: Rect) {
     let source = match app.active_tab {
         SourceTab::Local => "сейчас играет",
         SourceTab::YouTube => "YouTube",
+        SourceTab::SoundCloud => "SoundCloud",
         SourceTab::Radio => "радио",
     };
     centered(

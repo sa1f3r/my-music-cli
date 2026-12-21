@@ -386,7 +386,33 @@ pub enum SourceTab {
     #[default]
     Local,
     YouTube,
+    SoundCloud,
     Radio,
+}
+
+/// How the YouTube and SoundCloud tabs show what they list: cards with covers, or text rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum StreamView {
+    #[default]
+    Covers,
+    List,
+}
+
+impl StreamView {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Covers => Self::List,
+            Self::List => Self::Covers,
+        }
+    }
+
+    /// The switch in the tab's top right corner: shows the current view.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Covers => "▦ обложки",
+            Self::List => "≡ текст",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

@@ -32,11 +32,11 @@ pub(super) struct Transport {
 }
 
 impl App {
+    /// Stops YouTube playback (the account changed); SoundCloud plays on.
     pub(super) fn discard_ytm_playback(&mut self) {
-        if self
-            .queue
-            .current()
-            .is_some_and(|entry| matches!(entry.source, QueueSource::Ytm(_)))
+        if self.queue.current().is_some_and(|entry| {
+            matches!(&entry.source, QueueSource::Ytm(item) if !crate::core::soundcloud::is_soundcloud(item))
+        })
         {
             self.revoke_prime();
             self.queue.replace(Vec::new(), 0, false);
@@ -188,7 +188,9 @@ impl App {
             source,
             duration_ms,
         } = resolved;
+        let soundcloud = crate::core::soundcloud::is_soundcloud(&item);
         let container = match &source {
+            TrackSource::HttpVod { .. } if soundcloud => "m4a".into(),
             TrackSource::HttpVod { ext, .. } => ext.clone(),
             _ => String::new(),
         };
@@ -198,7 +200,12 @@ impl App {
             file_name: item.title.clone(),
             title: item.title,
             artist: item.artist,
-            album: "YouTube Music".into(),
+            album: if soundcloud {
+                "SoundCloud"
+            } else {
+                "YouTube Music"
+            }
+            .into(),
             album_artist: None,
             track_number: None,
             disc_number: None,

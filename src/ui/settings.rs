@@ -295,7 +295,7 @@ fn rows(app: &App) -> Vec<Row> {
             if app.config.download_mp3 {
                 "Формат скачивания (D) · mp3 320k (перекодирование) [F]"
             } else {
-                "Формат скачивания (D) · opus (оригинал YouTube) [F]"
+                "Формат скачивания (D) · оригинал: opus YouTube, m4a SoundCloud [F]"
             },
         ));
         if app.ytm.capabilities.lame {

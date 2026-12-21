@@ -4,6 +4,7 @@ pub mod fft;
 pub mod library;
 pub mod lyrics;
 pub mod queue;
+pub mod soundcloud;
 pub mod stream;
 pub mod types;
 pub mod ytm;

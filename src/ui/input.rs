@@ -236,7 +236,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
                 match app.active_tab {
                     SourceTab::Local => app.go_up_local(),
                     SourceTab::YouTube => app.ytm_back(),
-                    SourceTab::Radio => {}
+                    SourceTab::SoundCloud | SourceTab::Radio => {}
                 }
             }
         }
@@ -261,6 +261,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
             match app.active_tab {
                 SourceTab::Local => app.selected_idx = 0,
                 SourceTab::YouTube => app.ytm_move_card(app.ytm.current.shelf, isize::MIN),
+                SourceTab::SoundCloud => app.sc.selected = 0,
                 SourceTab::Radio => app.radio_selected = 0,
             }
         }
@@ -271,6 +272,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
                     app.selected_idx = app.local_rows.len() - 1;
                 }
                 SourceTab::YouTube => app.ytm_move_card(app.ytm.current.shelf, isize::MAX),
+                SourceTab::SoundCloud => app.sc_select_last(),
                 SourceTab::Radio if !app.radio_stations.is_empty() => {
                     app.radio_selected = app.radio_stations.len() - 1;
                 }
@@ -282,6 +284,8 @@ fn handle_key(app: &mut App, key: KeyEvent) {
                 app.next_track();
             } else if app.active_tab == SourceTab::YouTube && app.view_mode == PlayerView::Split {
                 app.ytm_move_grid(1, 0);
+            } else if sc_cards(app) {
+                app.sc_move(1);
             } else {
                 app.seek_relative_ms(10_000);
             }
@@ -291,6 +295,8 @@ fn handle_key(app: &mut App, key: KeyEvent) {
                 app.prev_track();
             } else if app.active_tab == SourceTab::YouTube && app.view_mode == PlayerView::Split {
                 app.ytm_move_grid(-1, 0);
+            } else if sc_cards(app) {
+                app.sc_move(-1);
             } else {
                 app.seek_relative_ms(-10_000);
             }
@@ -315,6 +321,12 @@ fn handle_key(app: &mut App, key: KeyEvent) {
             app.ytm_start_mix()
         }
         KeyCode::Char('d') | KeyCode::Char('D') => app.download_selected_yt(),
+        KeyCode::Char('l' | 'L')
+            if matches!(app.active_tab, SourceTab::YouTube | SourceTab::SoundCloud)
+                && app.view_mode == PlayerView::Split =>
+        {
+            app.toggle_stream_view()
+        }
         KeyCode::Char('i') | KeyCode::Char('I') => {
             if app.active_tab == SourceTab::YouTube && !app.ytm.capabilities.helper {
                 app.install_yt_dlp();
@@ -325,9 +337,18 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('S') => app.cycle_sort(true),
         KeyCode::Char('1') => app.switch_tab(SourceTab::Local),
         KeyCode::Char('2') => app.switch_tab(SourceTab::YouTube),
-        KeyCode::Char('3') => app.switch_tab(SourceTab::Radio),
+        KeyCode::Char('3') => app.switch_tab(SourceTab::SoundCloud),
+        KeyCode::Char('4') => app.switch_tab(SourceTab::Radio),
         _ => {}
     }
+}
+
+/// SoundCloud cards on screen: ← / → walk them instead of seeking.
+fn sc_cards(app: &App) -> bool {
+    app.active_tab == SourceTab::SoundCloud
+        && app.view_mode == PlayerView::Split
+        && app.config.stream_view == crate::core::types::StreamView::Covers
+        && !app.sc.tracks.is_empty()
 }
 
 /// Volume change per cell of a sideways drag on the volume knob.
@@ -441,6 +462,7 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) {
             HitAction::TrackList => app.move_active_list(scroll * 3),
             HitAction::MobileList => app.scroll_mobile_list(scroll),
             HitAction::YtmCard(..) => app.ytm_move_grid(0, scroll),
+            HitAction::ScCard(..) => app.sc_move_rows(scroll),
             _ => {}
         }
         app.hitboxes.invalidate();
@@ -485,6 +507,11 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) {
                 app.ytm_focus_card(shelf, card);
                 app.ytm_activate();
             }
+            HitAction::ScCard(index) => {
+                app.sc.selected = index;
+                app.sc_play_selected();
+            }
+            HitAction::StreamView => app.toggle_stream_view(),
             HitAction::YtmMood(index) => app.ytm_mood(index),
             HitAction::YtmMoodScroll(delta) => {
                 app.ytm.current.mood_scroll = app

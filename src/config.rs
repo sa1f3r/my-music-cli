@@ -1,7 +1,7 @@
 use crate::core::library::{AudioProbe, dir_contains_audio, is_supported_audio};
 use crate::core::types::{
     CoverMode, GlyphPalette, IconSet, OutputMode, RadioStation, RepeatMode, SortDir, SortField,
-    VisualizerMode, ZenLayout,
+    StreamView, VisualizerMode, ZenLayout,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -41,6 +41,8 @@ pub struct AppConfig {
     pub speed_changes_pitch: bool,
     /// YouTube downloads: `false` keeps the original Opus (`.opus`), `true` re-encodes to MP3 320k.
     pub download_mp3: bool,
+    /// YouTube and SoundCloud tabs: cards with covers or a text list.
+    pub stream_view: StreamView,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_json::Value>,
 }
@@ -89,6 +91,7 @@ impl Default for AppConfig {
             speed_changes_pitch: true,
             // On the phone downloads are MP3 by default (LAME is built into the app).
             download_mp3: cfg!(target_os = "android"),
+            stream_view: StreamView::Covers,
             extra: BTreeMap::new(),
         }
     }
@@ -232,6 +235,7 @@ fn merge_config_changes(saved: &mut AppConfig, previous: &AppConfig, current: &A
         playback_speed,
         speed_changes_pitch,
         download_mp3,
+        stream_view,
         ytm_save_session,
     );
     let current_output = (&current.audio_device, current.output_mode);

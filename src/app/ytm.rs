@@ -506,6 +506,10 @@ impl App {
                 let QueueSource::Ytm(item) = &self.queue.current()?.source else {
                     return None;
                 };
+                // A wave starts only from a YouTube track.
+                if crate::core::soundcloud::is_soundcloud(item) {
+                    return None;
+                }
                 Some((item.clone(), wave_target(item.id.clone(), None)))
             });
         let Some((item, target)) = seed else {

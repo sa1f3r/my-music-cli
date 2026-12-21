@@ -1,5 +1,6 @@
 use crate::config::{app_data_dir, atomic_write};
 use crate::core::queue::ResolveKey;
+use crate::core::soundcloud;
 use crate::core::stream::radio::search_radio_stations;
 use crate::core::stream::{lame, save};
 use crate::core::types::{RadioStation, TrackSource, YtTrackItem};
@@ -309,7 +310,8 @@ impl ResolvedSource {
         let url = url::Url::parse(url).ok()?;
         let expiry: u64 = url
             .query_pairs()
-            .find(|(key, _)| key == "expire")?
+            // YouTube signs with `expire`, SoundCloud's CDN with `expires`.
+            .find(|(key, _)| key == "expire" || key == "expires")?
             .1
             .parse()
             .ok()?;
@@ -422,7 +424,14 @@ pub fn spawn_resolver(name: &str, responses: Sender<ResolveResponse>) -> Sender<
                         &request.session,
                     )
                 };
-                let result = if !request.session.active() {
+                let result = if soundcloud::is_soundcloud(&request.item) {
+                    resolve_cached(
+                        &RESOLVED_CACHE,
+                        &request.item.id,
+                        request.force_refresh,
+                        || sc_resolve(&request.item),
+                    )
+                } else if !request.session.active() {
                     Err("Сессия YouTube завершена".into())
                 } else if request.session.cookies().is_some() {
                     resolve()
@@ -447,6 +456,22 @@ pub fn spawn_resolver(name: &str, responses: Sender<ResolveResponse>) -> Sender<
         })
         .expect("Не удалось запустить resolver YouTube");
     tx
+}
+
+/// A SoundCloud track: its HLS stream, fetched fresh (no account, no session).
+fn sc_resolve(item: &YtTrackItem) -> Result<ResolvedSource, String> {
+    let id = soundcloud::track_id(item).ok_or("Некорректный ID трека SoundCloud")?;
+    let stream = soundcloud::stream(id)?;
+    let mut updated = stream.track.queue_item();
+    // Keep what the list showed when SoundCloud leaves a field empty.
+    if updated.thumbnail.is_none() {
+        updated.thumbnail = item.thumbnail.clone();
+    }
+    Ok(ResolvedSource {
+        source: soundcloud::track_source(&stream),
+        duration_ms: updated.duration_ms.or(item.duration_ms),
+        item: updated,
+    })
 }
 
 pub fn find_js_runtime() -> Option<&'static str> {
@@ -663,6 +688,9 @@ fn yt_download(
     session: &Session,
     mp3: bool,
 ) -> Result<(String, PathBuf), String> {
+    if soundcloud::is_soundcloud(item) {
+        return soundcloud::download(item, dest_dir, mp3);
+    }
     // Without yt-dlp, and first of all on a phone: save the stream the player itself uses.
     // On a phone yt-dlp (with the account's cookies) is only the way past a "not a bot" check.
     let helper = find_yt_dlp();
@@ -883,7 +911,7 @@ fn yt_download_direct(
 }
 
 /// Re-encodes the downloaded file to `.mp3` next to it and removes the original.
-fn to_mp3(lame: &Path, downloaded: &Path) -> Result<PathBuf, String> {
+pub(crate) fn to_mp3(lame: &Path, downloaded: &Path) -> Result<PathBuf, String> {
     let target = downloaded.with_extension("mp3");
     let tmp = downloaded.with_extension("mp3.part");
     lame::encode_mp3(lame, downloaded, &tmp).inspect_err(|_| {

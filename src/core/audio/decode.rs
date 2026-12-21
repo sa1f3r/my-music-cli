@@ -1,5 +1,6 @@
 use crate::core::audio::speed::{self, Wsola};
 use crate::core::audio::{BLOCK_FRAMES, MAX_CHANNELS, PcmBlock};
+use crate::core::stream::hls::HlsReader;
 use crate::core::stream::http_source::RangeMediaSource;
 use crate::core::stream::icy::LiveIcySource;
 use crate::core::types::{Playable, SourceCapabilities, SourceFormatInfo, TrackId, TrackSource};
@@ -89,6 +90,20 @@ impl TrackDecoder {
         out_channels: u16,
         icy_title_tx: Option<Sender<String>>,
     ) -> Result<Self, String> {
+        if let TrackSource::HttpVod { url, ext, .. } = &playable.source
+            && ext == crate::core::soundcloud::HLS_EXT
+        {
+            let reader = HlsReader::open(url)?;
+            return Self::from_format(
+                playable,
+                Box::new(reader),
+                true,
+                false,
+                "AAC".into(),
+                out_rate,
+                out_channels,
+            );
+        }
         let mut hint = Hint::new();
         let (media_src, seekable, is_live, codec_fallback): (
             Box<dyn MediaSource>,
@@ -155,7 +170,26 @@ impl TrackDecoder {
                     format!("Формат не поддерживается: {e}")
                 }
             })?;
+        Self::from_format(
+            playable,
+            format,
+            seekable,
+            is_live,
+            codec_fallback,
+            out_rate,
+            out_channels,
+        )
+    }
 
+    fn from_format(
+        playable: &Playable,
+        format: Box<dyn FormatReader>,
+        seekable: bool,
+        is_live: bool,
+        codec_fallback: String,
+        out_rate: u32,
+        out_channels: u16,
+    ) -> Result<Self, String> {
         let track = format
             .default_track(TrackType::Audio)
             .or_else(|| {

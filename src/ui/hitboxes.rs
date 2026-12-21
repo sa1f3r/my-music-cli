@@ -41,6 +41,10 @@ pub enum HitAction {
     YtmDialogCancel,
     YtmBack,
     YtmCard(usize, usize),
+    /// A SoundCloud card in the covers view.
+    ScCard(usize),
+    /// Covers / text switch of the YouTube and SoundCloud tabs.
+    StreamView,
     YtmMood(usize),
     YtmMoodScroll(isize),
     Sort,
