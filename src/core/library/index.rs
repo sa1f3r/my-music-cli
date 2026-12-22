@@ -13,7 +13,7 @@ pub struct AlbumKey {
     artist: String,
 }
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ArtistKey(String);
 
 #[derive(Default)]
@@ -169,14 +169,103 @@ pub fn deduplicated_track_ids<'a>(
         .collect()
 }
 
+/// Names that contain a separator but belong to a single artist (lowercase).
+const WHOLE_NAMES: [&str; 7] = [
+    "ac/dc",
+    "m/a/r/r/s",
+    "tyler, the creator",
+    "earth, wind & fire",
+    "emerson, lake & palmer",
+    "crosby, stills & nash",
+    "blood, sweat & tears",
+];
+const LIST_SEPARATORS: [&str; 15] = [
+    ",",
+    "，",
+    "、",
+    ";",
+    "；",
+    "/",
+    "／",
+    " feat.",
+    " feat ",
+    " ft.",
+    " ft ",
+    " featuring ",
+    " (feat.",
+    " (ft.",
+    " [feat.",
+];
+/// These also occur inside band names ("Simon & Garfunkel").
+const JOINERS: [&str; 6] = [" & ", " x ", " х ", " × ", " vs. ", " vs "];
+
+fn split_on<'a>(credit: &'a str, separators: &[&str]) -> Vec<&'a str> {
+    // ASCII lowercasing keeps byte offsets valid for the original string.
+    let lowercase = credit.to_ascii_lowercase();
+    let mut parts = Vec::new();
+    let (mut start, mut at) = (0, 0);
+    while let Some(next) = lowercase[at..].chars().next() {
+        let rest = &lowercase[at..];
+        if credit[start..at].trim().is_empty()
+            && let Some(name) = WHOLE_NAMES.iter().find(|name| {
+                rest.strip_prefix(**name)
+                    .is_some_and(|tail| !tail.starts_with(char::is_alphanumeric))
+            })
+        {
+            at += name.len();
+            continue;
+        }
+        let separator = separators.iter().find(|separator| {
+            rest.strip_prefix(**separator).is_some_and(|tail| {
+                // "10,000 Maniacs"
+                !(lowercase[..at].ends_with(|c: char| c.is_ascii_digit())
+                    && tail.starts_with(|c: char| c.is_ascii_digit()))
+            })
+        });
+        if let Some(separator) = separator {
+            parts.push(&credit[start..at]);
+            at += separator.len();
+            start = at;
+        } else {
+            at += next.len_utf8();
+        }
+    }
+    parts.push(&credit[start..]);
+    parts
+        .into_iter()
+        .map(|part| {
+            let part = part.trim();
+            // The closing bracket of "(feat. Guest)".
+            match part.strip_suffix([')', ']']) {
+                Some(inner) if !part.contains(['(', '[']) => inner.trim(),
+                _ => part,
+            }
+        })
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+/// Individual artists of a credit. "A & B" may be one band, so it is split only when
+/// `known` has at least one of the parts as an artist of its own.
+fn split_artists<'a>(credit: &'a str, known: &HashSet<String>) -> Vec<&'a str> {
+    split_on(credit, &LIST_SEPARATORS)
+        .into_iter()
+        .flat_map(|name| {
+            let parts = split_on(name, &JOINERS);
+            if parts.iter().any(|part| known.contains(&normalized(part))) {
+                parts
+            } else {
+                vec![name]
+            }
+        })
+        .collect()
+}
+
 fn primary_artist(artist: &str) -> &str {
-    let lowercase = artist.to_ascii_lowercase();
-    let end = [" feat.", " ft.", " featuring ", ",", ";", " & ", " x "]
-        .iter()
-        .filter_map(|separator| lowercase.find(separator))
-        .min()
-        .unwrap_or(artist.len());
-    artist[..end].trim()
+    split_on(artist, &LIST_SEPARATORS)
+        .first()
+        .and_then(|name| split_on(name, &JOINERS).first().copied())
+        .unwrap_or("")
 }
 
 fn tagged_album_artist(track: &TrackMeta) -> Option<&str> {
@@ -240,6 +329,13 @@ impl LibraryIndex {
                 }
             }
         }
+
+        let known_artists: HashSet<_> = tracks
+            .iter()
+            .filter(|track| matches!(track.source, TrackSource::Local(_)))
+            .flat_map(|track| split_on(&track.artist, &LIST_SEPARATORS))
+            .map(normalized)
+            .collect();
 
         let mut groups = BTreeMap::<_, Vec<_>>::new();
         for track in tracks {
@@ -314,21 +410,23 @@ impl LibraryIndex {
             );
 
             for (track, _, album_artist) in tracks {
-                let track_artist = track.artist.trim();
-                let track_artist = if track_artist.is_empty() {
-                    UNKNOWN_ARTIST
-                } else {
-                    track_artist
-                };
-                let track_key = ArtistKey(normalized(track_artist));
-                let credit = tagged_album_artist(track).unwrap_or(album_artist);
-                let artists = std::iter::once((track_key.clone(), track_artist)).chain(
-                    Some(credit)
-                        .filter(|name| !name.is_empty())
-                        .map(|name| (ArtistKey(normalized(name)), name))
-                        .filter(|(key, _)| key != &track_key),
-                );
-                for (artist_key, name) in artists {
+                // A collaboration is listed under every artist it credits.
+                let mut names = split_artists(&track.artist, &known_artists);
+                if names.is_empty() {
+                    names.push(UNKNOWN_ARTIST);
+                }
+                // An album artist guessed from this very credit adds nothing new.
+                if tagged_album_artist(track).is_some()
+                    || album_artist != primary_artist(&track.artist)
+                {
+                    names.extend(split_artists(album_artist, &known_artists));
+                }
+                let mut seen = HashSet::new();
+                for name in names {
+                    let artist_key = ArtistKey(normalized(name));
+                    if !seen.insert(artist_key.clone()) {
+                        continue;
+                    }
                     let artist = index.artists.entry(artist_key).or_insert_with(|| Artist {
                         name: name.to_owned(),
                         ..Artist::default()
@@ -571,15 +669,79 @@ mod tests {
                 .flatten()
                 .copied()
                 .collect::<Vec<_>>(),
-            [first.id]
+            [first.id, third.id]
+        );
+        assert!(
+            !index
+                .artists
+                .contains_key(&ArtistKey("singer 1 feat. guest".into()))
         );
         assert_eq!(
-            index.artists[&ArtistKey("singer 1 feat. guest".into())]
+            index.artists[&ArtistKey("guest".into())]
                 .albums
                 .values()
                 .next()
                 .unwrap(),
             &[third.id]
+        );
+    }
+
+    #[test]
+    fn credits_split_into_artists_but_keep_whole_names() {
+        let known = HashSet::from(["known".to_owned()]);
+        for (credit, expected) in [
+            ("A, B", &["A", "B"][..]),
+            ("A/B/DJ C", &["A", "B", "DJ C"]),
+            (
+                "Rukaasuu， UdieNnx， HXVSAGE",
+                &["Rukaasuu", "UdieNnx", "HXVSAGE"],
+            ),
+            ("ELLA, ХОЛОД", &["ELLA", "ХОЛОД"]),
+            ("A (feat. B)", &["A", "B"]),
+            ("A Ft. B; C", &["A", "B", "C"]),
+            ("Akiko Shikata;", &["Akiko Shikata"]),
+            ("AC/DC", &["AC/DC"]),
+            (
+                "Guest, Tyler, The Creator",
+                &["Guest", "Tyler, The Creator"],
+            ),
+            ("Earth, Wind & Fire", &["Earth, Wind & Fire"]),
+            ("10,000 Maniacs", &["10,000 Maniacs"]),
+            ("Simon & Garfunkel", &["Simon & Garfunkel"]),
+            ("Known & New", &["Known", "New"]),
+            ("New X Known", &["New", "Known"]),
+            (" , ", &[]),
+        ] {
+            assert_eq!(split_artists(credit, &known), expected, "{credit}");
+        }
+    }
+
+    #[test]
+    fn collaborations_are_listed_under_each_artist_once() {
+        let fixture = TestLibrary::new();
+        let make = |file, artist: &str| {
+            let mut track = fixture.track(file);
+            track.artist = artist.into();
+            track.title = file.into();
+            track
+        };
+        let a = make("a.mp3", "Author A");
+        let b = make("b.mp3", "Author B");
+        let both = make("both.mp3", "Author A/author b, Author A");
+        let index = LibraryIndex::build(
+            std::slice::from_ref(&fixture.0),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &[a.clone(), b.clone(), both.clone()],
+        );
+        assert_eq!(index.artists.len(), 2);
+        assert_eq!(
+            index.artists[&ArtistKey("author a".into())].loose,
+            [a.id, both.id]
+        );
+        assert_eq!(
+            index.artists[&ArtistKey("author b".into())].loose,
+            [b.id, both.id]
         );
     }
 
