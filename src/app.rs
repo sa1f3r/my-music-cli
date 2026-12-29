@@ -652,14 +652,9 @@ impl App {
         }
     }
 
-    /// Plays quietly while another app speaks briefly (a voice message), then back to normal.
-    pub fn set_ducked(&mut self, ducked: bool) {
-        let volume = if ducked {
-            self.config.volume * 0.15
-        } else {
-            self.config.volume
-        };
-        let _ = self.audio.cmd_tx.send(AudioCommand::SetVolume(volume));
+    /// Fades the music to `gain` while another app speaks; 1.0 fades it back.
+    pub fn duck(&mut self, gain: f32) {
+        let _ = self.audio.cmd_tx.send(AudioCommand::Duck(gain));
     }
 
     pub fn toggle_pause(&mut self) {

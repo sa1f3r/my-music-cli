@@ -28,6 +28,26 @@ pub struct OutputSharedState {
     /// The output stream died (device unplugged, route closed by the OS); the app reopens it.
     pub stream_lost: AtomicBool,
     volume_bits: AtomicU32,
+    /// Extra gain while another app speaks (1.0 = none), separate from the user's volume.
+    duck_bits: AtomicU32,
+}
+
+/// Ducking speed in dB per second: equal steps in dB sound like an even fade.
+const DUCK_DOWN_DB_S: f32 = 40.0;
+const DUCK_UP_DB_S: f32 = 25.0;
+
+/// One sample of the ducking fade from `gain` towards `target`.
+#[inline]
+fn duck_step(gain: f32, target: f32, down: f32, up: f32) -> f32 {
+    if gain > target {
+        (gain * down).max(target)
+    } else {
+        (gain * up).min(target)
+    }
+}
+
+fn db_per_sample(db_per_second: f32, sample_rate: f32) -> f32 {
+    10.0f32.powf(db_per_second / 20.0 / sample_rate.max(1.0))
 }
 
 impl OutputSharedState {
@@ -43,6 +63,7 @@ impl OutputSharedState {
             paused: AtomicBool::new(true),
             stream_lost: AtomicBool::new(false),
             volume_bits: AtomicU32::new(initial_volume.clamp(0.0, 1.0).to_bits()),
+            duck_bits: AtomicU32::new(1.0f32.to_bits()),
         }
     }
 
@@ -112,6 +133,16 @@ impl OutputSharedState {
     pub fn set_volume(&self, v: f32) {
         self.volume_bits
             .store(v.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    }
+
+    /// Level the music fades to (never 0: the fade multiplies).
+    pub fn set_duck(&self, gain: f32) {
+        self.duck_bits
+            .store(gain.clamp(0.01, 1.0).to_bits(), Ordering::Relaxed);
+    }
+
+    fn duck(&self) -> f32 {
+        f32::from_bits(self.duck_bits.load(Ordering::Relaxed))
     }
 
     pub fn volume_linear_ui(&self) -> f32 {
@@ -203,6 +234,7 @@ impl SharedOutput {
 
         let lost = shared.clone();
         let mut engine_cb = CallbackState {
+            duck_gain: shared.duck(),
             cons,
             analysis_prod,
             shared,
@@ -212,6 +244,8 @@ impl SharedOutput {
             block_frame_idx: 0,
             smoothed_gain: 0.0,
             ramp_step: 1.0 / ((sample_rate as f32 * 0.008).max(1.0)), // ~8 ms click-free ramp
+            duck_down: db_per_sample(-DUCK_DOWN_DB_S, sample_rate as f32),
+            duck_up: db_per_sample(DUCK_UP_DB_S, sample_rate as f32),
             was_starved: false,
         };
 
@@ -305,6 +339,9 @@ struct CallbackState {
     block_frame_idx: usize,
     smoothed_gain: f32,
     ramp_step: f32,
+    duck_gain: f32,
+    duck_down: f32,
+    duck_up: f32,
     was_starved: bool,
 }
 
@@ -331,6 +368,13 @@ impl CallbackState {
         if paused && self.smoothed_gain <= 0.0001 {
             return (0.0, 0.0);
         }
+        // After the pause check: music paused while quiet fades in when it resumes.
+        self.duck_gain = duck_step(
+            self.duck_gain,
+            self.shared.duck(),
+            self.duck_down,
+            self.duck_up,
+        );
 
         // Discard stale generation blocks
         loop {
@@ -388,7 +432,7 @@ impl CallbackState {
             };
             self.block_frame_idx += 1;
             let _ = self.analysis_prod.try_push((l, r));
-            let g = self.smoothed_gain;
+            let g = self.smoothed_gain * self.duck_gain;
             ((l * g).clamp(-1.0, 1.0), (r * g).clamp(-1.0, 1.0))
         } else {
             (0.0, 0.0)
@@ -496,6 +540,29 @@ mod tests {
     use ringbuf::{HeapRb, traits::Split};
 
     #[test]
+    fn ducking_fades_down_and_back_up() {
+        let rate = 48_000.0;
+        let (down, up) = (
+            db_per_sample(-DUCK_DOWN_DB_S, rate),
+            db_per_sample(DUCK_UP_DB_S, rate),
+        );
+        let samples = |mut gain: f32, target: f32| {
+            let mut n = 0;
+            while gain != target {
+                gain = duck_step(gain, target, down, up);
+                n += 1;
+                assert!(n < 96_000, "the fade must end");
+            }
+            n as f32 / rate
+        };
+        // 8 dB for a notification, 18 dB for a voice message.
+        assert!((0.15..0.3).contains(&samples(1.0, 0.4)));
+        assert!((0.25..0.45).contains(&samples(0.4, 1.0)));
+        assert!((0.35..0.6).contains(&samples(1.0, 0.125)));
+        assert!((0.6..0.9).contains(&samples(0.125, 1.0)));
+    }
+
+    #[test]
     fn ten_percent_volume_still_drives_both_visualizers() {
         let (mut output, cons) = HeapRb::new(FFT_SIZE / BLOCK_FRAMES).split();
         let (analysis_prod, analysis_cons) = HeapRb::new(FFT_SIZE).split();
@@ -511,6 +578,9 @@ mod tests {
             block_frame_idx: 0,
             smoothed_gain: 0.0,
             ramp_step: 1.0,
+            duck_gain: 1.0,
+            duck_down: 1.0,
+            duck_up: 1.0,
             was_starved: false,
         };
         for start in (0..FFT_SIZE).step_by(BLOCK_FRAMES) {

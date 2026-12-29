@@ -13,9 +13,11 @@ import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.media.AudioPlaybackConfiguration
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.util.Log
 import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.session.PlaybackStateCompat
@@ -26,9 +28,9 @@ import androidx.media.app.NotificationCompat.MediaStyle
  * Keeps the player alive in the background and connects it to Android: media notification,
  * lock screen and headset buttons, audio focus and pausing when headphones are unplugged.
  *
- * Audio focus: a short sound (a voice message) makes the music quiet and then loud again; a
- * call pauses it; another app taking the sound for good (TikTok, a video) pauses it, and the
- * music comes back once that app is silent again.
+ * Audio focus: a notification dips the music slightly, a voice message makes it quiet, both
+ * with a smooth fade; a call or a video (TikTok, YouTube) fades it out and pauses it, and the
+ * music comes back once that app lets the sound go.
  */
 class PlayerService : Service() {
     private lateinit var session: MediaSessionCompat
@@ -36,8 +38,45 @@ class PlayerService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private var last: Native.Playing? = null
     private var focus: AudioFocusRequest? = null
+    /** Paused for another app's temporary sound: resume when Android gives the focus back. */
     private var pausedByFocus = false
-    private var ducked = false
+    /** Quietness asked by audio focus, and by a notification heard playing: the lower wins. */
+    private var focusDuck = 1f
+    private var soundDuck = 1f
+
+    /**
+     * Android skips the focus request for a notification while the music goes to a remote output
+     * (scrcpy, casting), so notifications are also noticed by their sound.
+     */
+    private val sounds = object : AudioManager.AudioPlaybackCallback() {
+        override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>) {
+            val heard = configs.any { it.audioAttributes.usage in NOTIFICATION_USAGES }
+            val gain = if (heard) DUCK_NOTIFICATION else 1f
+            if (gain == soundDuck) return
+            Log.i("music", "notification sound: $heard")
+            soundDuck = gain
+            Native.duck(minOf(focusDuck, soundDuck))
+        }
+    }
+
+    private fun duck(gain: Float) {
+        focusDuck = gain
+        Native.duck(minOf(focusDuck, soundDuck))
+    }
+
+    /** Fading out before a pause for another app. */
+    private var fading = false
+    private val pauseFaded = Runnable {
+        fading = false
+        Native.setPlaying(false)
+    }
+    private val resume = Runnable {
+        if (pausedByFocus) {
+            pausedByFocus = false
+            Native.setPlaying(true)
+        }
+        duck(1f)
+    }
     /** Paused because another app took the sound for good: resume once it is silent. */
     private var waitingSince = 0L
     private var silentPolls = 0
@@ -82,6 +121,7 @@ class PlayerService : Service() {
         }
         registerReceiver(noisy, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
         startForeground(NOTIFICATION, notification(null), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+        audio.registerAudioPlaybackCallback(sounds, handler)
         handler.post(poll)
     }
 
@@ -117,6 +157,8 @@ class PlayerService : Service() {
         last = now
         if (now?.playing == true && prev?.playing != true) {
             waitingSince = 0L
+            pausedByFocus = false
+            duck(1f)
             requestFocus()
         }
         if (now == prev) return
@@ -164,39 +206,107 @@ class PlayerService : Service() {
     }
 
     private fun onFocus(change: Int) {
+        Log.i("music", "focus: $change, mode ${audio.mode}, others ${otherSounds()}")
+        handler.removeCallbacks(resume)
         when (change) {
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT, AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
-                if (last?.playing != true) return
-                if (audio.mode == AudioManager.MODE_NORMAL) {
-                    // A voice message or a notification: keep playing, quietly.
-                    ducked = true
-                    Native.duck(true)
-                } else {
-                    // A call: pause, and play again when it ends.
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                if (last?.playing != true || fading) return
+                duck(DUCK_NOTIFICATION)
+                probe(ducking = true)
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                if (last?.playing != true || fading) return
+                if (audio.mode != AudioManager.MODE_NORMAL) {
                     pausedByFocus = true
-                    Native.setPlaying(false)
+                    fadeOut()
+                } else {
+                    // TikTok and Telegram ask for the sound in the same way: get quiet at once,
+                    // then see what they play.
+                    duck(DUCK_VOICE)
+                    probe(ducking = false)
                 }
             }
             AudioManager.AUDIOFOCUS_LOSS -> {
-                if (ducked) {
-                    ducked = false
-                    Native.duck(false)
-                }
+                stopProbe()
+                pausedByFocus = false
                 if (last?.playing == true) {
-                    Native.setPlaying(false)
+                    fadeOut()
                     waitingSince = System.currentTimeMillis()
                     silentPolls = 0
                 }
             }
             AudioManager.AUDIOFOCUS_GAIN -> {
-                if (ducked) {
-                    ducked = false
-                    Native.duck(false)
+                stopProbe()
+                if (fading) {
+                    handler.removeCallbacks(pauseFaded)
+                    fading = false
+                    pausedByFocus = false
                 }
-                if (pausedByFocus) Native.setPlaying(true)
-                pausedByFocus = false
+                // A paused player waits a moment: apps drop and retake the sound between videos.
+                if (pausedByFocus) handler.postDelayed(resume, 600) else duck(1f)
             }
         }
+    }
+
+    private fun fadeOut() {
+        fading = true
+        duck(DUCK_VOICE)
+        handler.postDelayed(pauseFaded, 450)
+    }
+
+    private var probing: Runnable? = null
+
+    private fun stopProbe() {
+        probing?.let { handler.removeCallbacks(it) }
+        probing = null
+    }
+
+    /**
+     * Finds out what the other app plays, which starts a moment after it takes the focus: a voice
+     * message keeps the music quiet, anything else that did not agree to [ducking] pauses it.
+     */
+    private fun probe(ducking: Boolean) {
+        stopProbe()
+        var left = 12
+        val check = object : Runnable {
+            override fun run() {
+                val sounds = otherSounds().filter { it.usage == AudioAttributes.USAGE_MEDIA }
+                val voice = sounds.isNotEmpty() && sounds.all {
+                    it.contentType == AudioAttributes.CONTENT_TYPE_MUSIC ||
+                        it.contentType == AudioAttributes.CONTENT_TYPE_SPEECH
+                }
+                left--
+                if (sounds.isEmpty() && left > 0) {
+                    handler.postDelayed(this, 150)
+                    return
+                }
+                probing = null
+                Log.i("music", "focus: ${if (voice) "voice" else "other"}, ducking $ducking, $sounds")
+                if (ducking) {
+                    if (sounds.isNotEmpty()) duck(DUCK_VOICE)
+                } else if (!voice) {
+                    pausedByFocus = true
+                    fadeOut()
+                }
+            }
+        }
+        probing = check
+        handler.postDelayed(check, 150)
+    }
+
+    /**
+     * What other apps play right now. Android hides whose sound it is, so drop one like ours:
+     * the player's stream (cpal) has no content type set.
+     */
+    private fun otherSounds(): List<AudioAttributes> {
+        val all = audio.activePlaybackConfigurations.map { it.audioAttributes }.toMutableList()
+        if (last?.playing == true) {
+            val own = all.indexOfFirst {
+                it.usage == AudioAttributes.USAGE_MEDIA && it.contentType == AudioAttributes.CONTENT_TYPE_UNKNOWN
+            }
+            if (own >= 0) all.removeAt(own)
+        }
+        return all
     }
 
     private fun openApp(): PendingIntent = PendingIntent.getActivity(
@@ -248,6 +358,7 @@ class PlayerService : Service() {
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
         runCatching { unregisterReceiver(noisy) }
+        audio.unregisterAudioPlaybackCallback(sounds)
         focus?.let { audio.abandonAudioFocusRequest(it) }
         session.release()
         Native.save()
@@ -259,6 +370,18 @@ class PlayerService : Service() {
     companion object {
         private const val CHANNEL = "playback"
         private const val NOTIFICATION = 1
+        /** About -8 dB: the notification is heard, the music barely dips. */
+        private const val DUCK_NOTIFICATION = 0.4f
+        @Suppress("DEPRECATION")
+        private val NOTIFICATION_USAGES = setOf(
+            AudioAttributes.USAGE_NOTIFICATION,
+            AudioAttributes.USAGE_NOTIFICATION_EVENT,
+            AudioAttributes.USAGE_NOTIFICATION_COMMUNICATION_INSTANT,
+            AudioAttributes.USAGE_NOTIFICATION_COMMUNICATION_DELAYED,
+            AudioAttributes.USAGE_NOTIFICATION_COMMUNICATION_REQUEST,
+        )
+        /** About -18 dB: speech is clear over the music. */
+        private const val DUCK_VOICE = 0.125f
         const val ACTION_PREV = "dev.sa1f3r.music.PREV"
         const val ACTION_TOGGLE = "dev.sa1f3r.music.TOGGLE"
         const val ACTION_NEXT = "dev.sa1f3r.music.NEXT"

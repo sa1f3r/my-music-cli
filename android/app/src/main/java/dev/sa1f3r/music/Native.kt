@@ -52,8 +52,8 @@ object Native {
     external fun save()
     /** Pause (false) or resume (true): audio focus, never a toggle. */
     external fun setPlaying(playing: Boolean)
-    /** Play quietly while another app speaks briefly. */
-    external fun duck(ducked: Boolean)
+    /** Fade the music to this gain while another app speaks; 1 fades it back. */
+    external fun duck(gain: Float)
     external fun stop()
     external fun finished(): String?
 

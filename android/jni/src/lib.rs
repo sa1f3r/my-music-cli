@@ -4,7 +4,7 @@
 use crossterm::event::KeyModifiers;
 use jni_sys::{
     JNI_ERR, JNI_FALSE, JNI_TRUE, JNI_VERSION_1_6, JNIEnv, JavaVM, jboolean, jbyteArray, jclass,
-    jint, jintArray, jlong, jobject, jsize, jstring,
+    jfloat, jint, jintArray, jlong, jobject, jsize, jstring,
 };
 use std::ffi::c_void;
 use std::sync::Mutex;
@@ -274,9 +274,9 @@ pub extern "system" fn Java_dev_sa1f3r_music_Native_setPlaying(
 pub extern "system" fn Java_dev_sa1f3r_music_Native_duck(
     _env: *mut JNIEnv,
     _class: jclass,
-    ducked: jboolean,
+    gain: jfloat,
 ) {
-    with_engine(|e| e.duck(ducked != 0));
+    with_engine(|e| e.duck(gain));
 }
 
 #[unsafe(no_mangle)]

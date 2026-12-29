@@ -81,7 +81,7 @@ enum Input {
     /// Android audio focus: pause or resume (not a toggle, so it never lands in a text field).
     Playing(bool),
     /// Android audio focus: another app speaks briefly (a voice message), play quietly.
-    Duck(bool),
+    Duck(f32),
 }
 
 /// A request from the player to the phone app (for now only "sign-in": open Google's page).
@@ -190,8 +190,8 @@ impl Engine {
         let _ = self.tx.send(Input::Playing(playing));
     }
 
-    pub fn duck(&self, ducked: bool) {
-        let _ = self.tx.send(Input::Duck(ducked));
+    pub fn duck(&self, gain: f32) {
+        let _ = self.tx.send(Input::Duck(gain));
     }
 
     pub fn sign_in(&self, cookies: std::path::PathBuf) {
@@ -283,7 +283,7 @@ fn run(
                 Ok(Input::Quit) => app.should_quit = true,
                 Ok(Input::SignIn(path)) => app.sign_in_with_cookie_file(path),
                 Ok(Input::Playing(playing)) => app.set_playing(playing),
-                Ok(Input::Duck(ducked)) => app.set_ducked(ducked),
+                Ok(Input::Duck(gain)) => app.duck(gain),
                 Err(_) => break,
             }
         }
@@ -344,7 +344,7 @@ fn run(
                 Input::Quit => app.should_quit = true,
                 Input::SignIn(path) => app.sign_in_with_cookie_file(path),
                 Input::Playing(playing) => app.set_playing(playing),
-                Input::Duck(ducked) => app.set_ducked(ducked),
+                Input::Duck(gain) => app.duck(gain),
             }
         }
     }

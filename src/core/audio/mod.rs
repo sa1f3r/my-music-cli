@@ -520,6 +520,7 @@ fn run_control_loop(
                 AudioCommand::SetVolume(v) => {
                     pending_vol = Some(v.clamp(0.0, 1.0));
                 }
+                AudioCommand::Duck(gain) => shared.set_duck(gain),
                 AudioCommand::Seek {
                     target_ms,
                     request_id,

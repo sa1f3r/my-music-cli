@@ -206,6 +206,8 @@ pub enum AudioCommand {
         request_id: RequestId,
     },
     SetVolume(f32), // 0.0..=1.0
+    /// Temporary gain while another app speaks (1.0 = back to normal), faded smoothly.
+    Duck(f32),
     SetDevice {
         request_id: RequestId,
         device_name: Option<String>,
