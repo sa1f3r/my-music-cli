@@ -30,10 +30,11 @@ import kotlin.concurrent.thread
  * "latest release" link, not api.github.com: the API allows 60 requests an hour per address,
  * and behind a VPN that address is shared with many people.
  *
- * Android decides how the install looks. The first time it asks the user to confirm; once the
- * app has installed itself, Android 12+ may do it silently. Installing closes the app, so it
- * never happens while music plays: a confirmation waits for a pause with the app open, a silent
- * install for the app to leave the screen.
+ * Android decides how the install looks. The first time it asks the user to confirm; after that
+ * Android 12+ lets an app update itself silently. Some phones (Xiaomi) refuse silent installs
+ * after all: then the app asks for the usual confirmation and does so from then on. Installing
+ * closes the app, so it never happens while music plays: a confirmation waits for a pause with
+ * the app open, a silent install for the app to leave the screen.
  */
 object Updater {
     private const val RELEASES = "https://github.com/sa1f3r/my-music-cli/releases"
@@ -58,6 +59,9 @@ object Updater {
     private var readyVersion = ""
     private var installing = false
 
+    /** Android showed the user a confirmation for the current install. */
+    private var asked = false
+
     /** Android's confirmation that arrived while the app was off screen. */
     private var confirmation: Intent? = null
 
@@ -79,9 +83,8 @@ object Updater {
 
     fun onResume(activity: Activity) {
         screen = WeakReference(activity)
-        confirmation?.let {
-            confirmation = null
-            activity.startActivity(it)
+        if (confirmation != null) {
+            if (Native.playing()?.playing != true) confirm(activity)
             return
         }
         // Give the player a moment: the user may be coming back to press play.
@@ -108,7 +111,13 @@ object Updater {
     /** The row in the settings: install what is ready, or look for a new version now. */
     fun tapped(context: Context) {
         val file = ready
-        if (file != null) install(context.applicationContext, file) else check(context, manual = true)
+        if (confirmation != null) confirm(context) else if (file != null) install(context.applicationContext, file) else check(context, manual = true)
+    }
+
+    private fun confirm(context: Context) {
+        val dialog = confirmation ?: return
+        confirmation = null
+        context.startActivity(dialog)
     }
 
     private fun installIfQuiet(background: Context? = null) {
@@ -260,16 +269,17 @@ object Updater {
 
     // ---- install ----
 
-    /** Android 12+ may skip the confirmation when the app was last installed by itself. */
-    private fun canBeSilent(context: Context): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return false
-        val source = runCatching { context.packageManager.getInstallSourceInfo(context.packageName) }.getOrNull()
-        return source?.installingPackageName == context.packageName
-    }
+    /** Android 12+ skips the confirmation when an app allowed to install updates itself. */
+    private fun canBeSilent(context: Context): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            !prefs(context).getBoolean("confirm", false) &&
+            context.packageManager.canRequestPackageInstalls()
 
     private fun install(app: Context, file: File) {
         if (installing) return
         installing = true
+        asked = false
+        val silent = canBeSilent(app)
         status(app, "устанавливаю $readyVersion…")
         Native.save()
         thread(name = "update-install", isDaemon = true) {
@@ -280,7 +290,13 @@ object Updater {
                 params.setAppPackageName(app.packageName)
                 params.setSize(file.length())
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
+                    params.setRequireUserAction(
+                        if (silent) {
+                            PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED
+                        } else {
+                            PackageInstaller.SessionParams.USER_ACTION_REQUIRED
+                        },
+                    )
                 }
                 id = installer.createSession(params)
                 installer.openSession(id).use { session ->
@@ -307,15 +323,24 @@ object Updater {
     fun installStatus(app: Context, intent: Intent) {
         when (val code = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)) {
             PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                asked = true
                 @Suppress("DEPRECATION")
-                val confirm = intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT) ?: return
+                confirmation = intent.getParcelableExtra(Intent.EXTRA_INTENT)
                 val activity = screen.get()
-                if (activity != null) activity.startActivity(confirm) else confirmation = confirm
+                if (activity != null) confirm(activity) else status(app, "$readyVersion ждёт подтверждения, нажми")
             }
             PackageInstaller.STATUS_SUCCESS -> installing = false
             else -> {
                 Log.w(TAG, "update: status $code ${intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)}")
-                val declined = code == PackageInstaller.STATUS_FAILURE_ABORTED
+                val file = ready
+                if (!asked && file != null && canBeSilent(app)) {
+                    // The phone refuses silent installs: ask the user, now and later.
+                    prefs(app).edit().putBoolean("confirm", true).apply()
+                    installing = false
+                    install(app, file)
+                    return
+                }
+                val declined = asked && code == PackageInstaller.STATUS_FAILURE_ABORTED
                 failed(app, if (declined) "отменено" else "Android отказал ($code)", declined)
             }
         }
