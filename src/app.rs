@@ -139,6 +139,8 @@ pub struct App {
     pub mobile_settings_scroll: usize,
     /// Something only the phone app can do (open the sign-in page), picked up by the host.
     pub platform_request: Option<&'static str>,
+    /// Phone: what the updater is doing, told by the host ("0.4.0, последняя").
+    pub update_status: String,
     /// YouTube videos being saved and saved in this run (download buttons show it).
     pub yt_downloading: std::collections::HashSet<String>,
     pub yt_downloaded: std::collections::HashSet<String>,
@@ -273,6 +275,7 @@ impl App {
             mobile_prev_tap: None,
             mobile_settings_scroll: 0,
             platform_request: None,
+            update_status: String::new(),
             yt_downloading: Default::default(),
             yt_downloaded: Default::default(),
             folder_scroll: 0,
@@ -1178,6 +1181,16 @@ impl App {
 
     pub fn toggle_download_format(&mut self) {
         self.config.download_mp3 = !self.config.download_mp3;
+        self.hitboxes.invalidate();
+        self.persist_config();
+    }
+
+    /// Phone: the host checks GitHub and installs; switching it on checks at once.
+    pub fn toggle_auto_update(&mut self) {
+        self.config.auto_update = !self.config.auto_update;
+        if self.config.auto_update {
+            self.platform_request = Some("update-auto");
+        }
         self.hitboxes.invalidate();
         self.persist_config();
     }

@@ -167,6 +167,8 @@ class TerminalView(context: Context) : View(context) {
             loadImages()
             when (Native.request()) {
                 "sign-in" -> context.startActivity(android.content.Intent(context, LoginActivity::class.java))
+                "update" -> Updater.tapped(context)
+                "update-auto" -> Updater.check(context, manual = false)
             }
             val wants = Native.keyboard()
             if (wants != keyboard) {

@@ -36,10 +36,17 @@ class MainActivity : Activity() {
             return
         }
         if (terminal == null) startPlayer()
+        Updater.onResume(this)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        Updater.onStop(this)
     }
 
     override fun onPause() {
         super.onPause()
+        Updater.onPause()
         if (terminal != null) Native.save()
     }
 
@@ -93,6 +100,7 @@ class MainActivity : Activity() {
     private fun startPlayer() {
         Native.ensureInit(this)
         YtDlp.start(this)
+        Updater.start(this)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {

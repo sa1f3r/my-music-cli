@@ -15,6 +15,7 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -82,10 +83,20 @@ enum Input {
     Playing(bool),
     /// Android audio focus: another app speaks briefly (a voice message), play quietly.
     Duck(f32),
+    /// What the app's updater is doing, for the settings page.
+    Update(String),
 }
 
-/// A request from the player to the phone app (for now only "sign-in": open Google's page).
+/// A request from the player to the phone app: "sign-in" opens Google's page, "update" checks
+/// for a new version or installs the downloaded one, "update-auto" checks quietly.
 static REQUEST: Mutex<Option<&'static str>> = Mutex::new(None);
+
+/// The auto-update setting: -1 until the config is read, then 0 or 1.
+static AUTO_UPDATE: AtomicI32 = AtomicI32::new(-1);
+
+pub fn auto_update() -> i32 {
+    AUTO_UPDATE.load(Ordering::Relaxed)
+}
 
 /// What the player asks the phone app to do, once.
 pub fn take_request() -> Option<&'static str> {
@@ -194,6 +205,10 @@ impl Engine {
         let _ = self.tx.send(Input::Duck(gain));
     }
 
+    pub fn update_status(&self, status: String) {
+        let _ = self.tx.send(Input::Update(status));
+    }
+
     pub fn sign_in(&self, cookies: std::path::PathBuf) {
         let _ = self.tx.send(Input::SignIn(cookies));
     }
@@ -284,6 +299,7 @@ fn run(
                 Ok(Input::SignIn(path)) => app.sign_in_with_cookie_file(path),
                 Ok(Input::Playing(playing)) => app.set_playing(playing),
                 Ok(Input::Duck(gain)) => app.duck(gain),
+                Ok(Input::Update(status)) => app.update_status = status,
                 Err(_) => break,
             }
         }
@@ -304,6 +320,7 @@ fn run(
         export(terminal.backend().buffer(), seq, &mut out);
         out.images = app.graphics.native_images();
         out.keyboard = app.wants_keyboard();
+        AUTO_UPDATE.store(i32::from(app.config.auto_update), Ordering::Relaxed);
         if let Some(request) = app.platform_request.take() {
             *REQUEST.lock().unwrap_or_else(|e| e.into_inner()) = Some(request);
         }
@@ -345,6 +362,7 @@ fn run(
                 Input::SignIn(path) => app.sign_in_with_cookie_file(path),
                 Input::Playing(playing) => app.set_playing(playing),
                 Input::Duck(gain) => app.duck(gain),
+                Input::Update(status) => app.update_status = status,
             }
         }
     }

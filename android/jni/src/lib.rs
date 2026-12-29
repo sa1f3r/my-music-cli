@@ -8,7 +8,7 @@ use jni_sys::{
 };
 use std::ffi::c_void;
 use std::sync::Mutex;
-use term_player::mobile::{Engine, Frame, Touch, key_code, set_yt_dlp, take_request};
+use term_player::mobile::{Engine, Frame, Touch, auto_update, key_code, set_yt_dlp, take_request};
 
 static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
 static FRAME: Mutex<Option<Frame>> = Mutex::new(None);
@@ -436,7 +436,27 @@ pub unsafe extern "system" fn Java_dev_sa1f3r_music_Native_signIn(
     with_engine(|e| e.sign_in(path.into()));
 }
 
-/// What the player asks the app to do ("sign-in"), or null.
+/// What the app's updater is doing, shown on the settings page.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_dev_sa1f3r_music_Native_updateStatus(
+    env: *mut JNIEnv,
+    _class: jclass,
+    status: jstring,
+) {
+    let status = unsafe { read_string(env, status) };
+    with_engine(|e| e.update_status(status));
+}
+
+/// The auto-update setting: -1 not known yet, 0 off, 1 on.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_sa1f3r_music_Native_autoUpdate(
+    _env: *mut JNIEnv,
+    _class: jclass,
+) -> jint {
+    auto_update()
+}
+
+/// What the player asks the app to do ("sign-in", "update", "update-auto"), or null.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_dev_sa1f3r_music_Native_request(
     env: *mut JNIEnv,

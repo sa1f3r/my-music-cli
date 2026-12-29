@@ -4,7 +4,7 @@
 
 Есть и **мобильная версия для Android** (`android/`): тот же плеер, тот же код на Rust и та же консольная картинка, но под палец. Подробности в разделе [«Мобильная версия (Android)»](#мобильная-версия-android).
 
-**[⬇ Скачать APK для Android](https://github.com/sa1f3r/my-music-cli/releases/latest/download/my-music-cli-android-arm64.apk)** · **[⬇ Скачать для Windows](https://github.com/sa1f3r/my-music-cli/releases/latest/download/music-windows-x64.exe)** · [все версии](https://github.com/sa1f3r/my-music-cli/releases)
+**[⬇ Скачать APK для Android](https://github.com/sa1f3r/my-music-cli/releases/latest/download/my-music-cli-android-arm64.apk)** · **[⬇ Скачать для Windows](https://github.com/sa1f3r/my-music-cli/releases/download/v0.4.0/music-windows-x64.exe)** · [все версии](https://github.com/sa1f3r/my-music-cli/releases)
 
 ![music-cli demo](assets/demo.gif)
 
@@ -74,6 +74,7 @@
 - **yt-dlp встроен**: Python, yt-dlp и QuickJS идут в APK (библиотека [youtubedl-android](https://github.com/yausername/youtubedl-android)), ставить ничего не надо. yt-dlp обновляется сам раз в сутки. Если свежий релиз сломан для YouTube, плеер берёт последний рабочий.
 - **mp3**: кодировщик LAME собран прямо в APK, скачивать его не нужно.
 - **Радио**: как на ПК.
+- **Автообновление**: приложение само находит новый релиз на GitHub, скачивает APK по Wi-Fi и предлагает установить, когда музыка не играет. Выключается в меню → «Автообновление», там же можно проверить вручную.
 - **Фоновое воспроизведение**: музыка играет со свёрнутым приложением и выключенным экраном, управление в уведомлении.
 - **Звук**: выбор устройства вывода в меню. Если устройство пропало (например, отключили провод), звук сам переключается обратно.
 - **Иконка**: пиксельная пластинка. Варианты иконок и скрипт, который их рисует, лежат в `android/icon-options/`.
@@ -97,6 +98,8 @@
 powershell -ExecutionPolicy Bypass -File android\build.ps1
 ```
 
+Перед релизом нужно поднять `versionCode` и `versionName` в `android/app/build.gradle.kts` и приложить APK к релизу под именем `my-music-cli-android-arm64.apk`: по ним телефоны находят обновление. Подписывать надо тем же ключом, иначе Android не поставит новую версию поверх старой.
+
 Готовый файл: `android\music-release.apk`. С ключом `-Install` скрипт сразу ставит его на подключённый по USB телефон через `adb`. Release-сборка подписана debug-ключом: для своего телефона это нормально, для Google Play нет.
 
 ### Как это устроено
@@ -109,6 +112,8 @@ powershell -ExecutionPolicy Bypass -File android\build.ps1
 | `android/app/.../TerminalView.kt` | Рисует клетки терминала и HD-обложки, передаёт касания и прокрутку |
 | `android/app/.../PlayerService.kt` | Фоновое воспроизведение и уведомление |
 | `android/app/.../LoginActivity.kt` | Страница входа Google и передача cookies плееру |
+| `android/app/.../Updater.kt` | Автообновление из релизов GitHub |
+| `android/themes/` | Четыре темы нового дизайна: цвета, звуки, описание (пока не подключены) |
 | `android/app/.../YtDlp.kt` | Распаковка, ежедневное обновление и выбор рабочей версии yt-dlp |
 | `android/build.ps1`, `android/setup-sdk.ps1` | Сборка APK и первичная настройка SDK |
 

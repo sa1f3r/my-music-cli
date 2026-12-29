@@ -25,6 +25,8 @@ pub enum SettingsAction {
     CoverMode,
     GlyphMode,
     Icons,
+    AutoUpdate,
+    CheckUpdate,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -405,6 +407,21 @@ fn rows(app: &App) -> Vec<Row> {
         ),
     ]);
     rows.push(Row::info("graphics", app.graphics.caps().description()));
+    if app.mobile {
+        rows.push(Row::section("Обновления"));
+        rows.push(Row::action(
+            SettingsAction::AutoUpdate,
+            if app.config.auto_update {
+                "Автообновление · вкл, новые версии с GitHub"
+            } else {
+                "Автообновление · выкл"
+            },
+        ));
+        rows.push(Row::action(
+            SettingsAction::CheckUpdate,
+            format!("Проверить обновление · {}", app.update_status),
+        ));
+    }
     rows
 }
 
@@ -529,6 +546,8 @@ pub fn activate(app: &mut App, action: SettingsAction) {
         SettingsAction::CoverMode => app.cycle_cover_mode(),
         SettingsAction::GlyphMode => app.cycle_glyph_palette(),
         SettingsAction::Icons => app.toggle_icon_set(),
+        SettingsAction::AutoUpdate => app.toggle_auto_update(),
+        SettingsAction::CheckUpdate => app.platform_request = Some("update"),
     }
 }
 

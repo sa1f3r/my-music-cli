@@ -1371,4 +1371,30 @@ mod phone_pages {
         assert!(app.roots[0].ends_with("Альбомы"), "{:?}", app.roots);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn updates_are_switched_and_checked_from_the_phone_settings() {
+        let (mut app, _c, _e) = App::for_test(AppConfig::default());
+        app.mobile = true;
+        app.update_status = "0.4.0, последняя".into();
+        let mut terminal = Terminal::new(TestBackend::new(44, 90)).unwrap();
+        tap_ready(&mut terminal, &mut app);
+        let page = screen(&mut terminal, &mut app);
+        assert!(page.contains("Автообновление") && page.contains("0.4.0, последняя"));
+
+        tap(&mut app, HitAction::Settings(SettingsAction::AutoUpdate));
+        assert!(!app.config.auto_update && app.platform_request.is_none());
+        screen(&mut terminal, &mut app);
+        tap(&mut app, HitAction::Settings(SettingsAction::AutoUpdate));
+        assert!(app.config.auto_update);
+        assert_eq!(app.platform_request.take(), Some("update-auto"));
+        screen(&mut terminal, &mut app);
+        tap(&mut app, HitAction::Settings(SettingsAction::CheckUpdate));
+        assert_eq!(app.platform_request.take(), Some("update"));
+    }
+
+    fn tap_ready(terminal: &mut Terminal<TestBackend>, app: &mut App) {
+        screen(terminal, app);
+        tap(app, HitAction::YtmOpenSettings);
+    }
 }

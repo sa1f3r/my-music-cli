@@ -43,6 +43,8 @@ pub struct AppConfig {
     pub download_mp3: bool,
     /// YouTube and SoundCloud tabs: cards with covers or a text list.
     pub stream_view: StreamView,
+    /// Phone: fetch and install new releases from GitHub by itself.
+    pub auto_update: bool,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_json::Value>,
 }
@@ -92,6 +94,7 @@ impl Default for AppConfig {
             // On the phone downloads are MP3 by default (LAME is built into the app).
             download_mp3: cfg!(target_os = "android"),
             stream_view: StreamView::Covers,
+            auto_update: true,
             extra: BTreeMap::new(),
         }
     }
@@ -236,6 +239,7 @@ fn merge_config_changes(saved: &mut AppConfig, previous: &AppConfig, current: &A
         speed_changes_pitch,
         download_mp3,
         stream_view,
+        auto_update,
         ytm_save_session,
     );
     let current_output = (&current.audio_device, current.output_mode);

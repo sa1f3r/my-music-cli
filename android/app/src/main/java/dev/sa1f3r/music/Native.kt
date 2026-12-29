@@ -45,7 +45,13 @@ object Native {
     /** The sign-in page saved the account's cookies (cookies.txt) here. */
     external fun signIn(path: String)
 
-    /** What the player asks the app to do ("sign-in"), once, or null. */
+    /** What the updater is doing, for the settings page. */
+    external fun updateStatus(status: String)
+
+    /** The auto-update setting: -1 not known yet, 0 off, 1 on. */
+    external fun autoUpdate(): Int
+
+    /** What the player asks the app to do ("sign-in", "update", "update-auto"), once, or null. */
     external fun request(): String?
 
     external fun nowPlaying(): String?
