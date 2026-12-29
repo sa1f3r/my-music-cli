@@ -88,6 +88,8 @@ enum Input {
     Update(String),
     /// A command of the themed screens ([`crate::skin`]).
     Command(String),
+    /// The app is on the screen: in the background only the music is looked after.
+    Visible(bool),
 }
 
 /// A request from the player to the phone app: "sign-in" opens Google's page, "update" checks
@@ -165,6 +167,11 @@ impl Engine {
         }
     }
 
+    /// The app came to the screen or left it.
+    pub fn show(&self, visible: bool) {
+        let _ = self.tx.send(Input::Visible(visible));
+    }
+
     /// A command of the themed screens.
     pub fn command(&self, json: String) {
         let _ = self.tx.send(Input::Command(json));
@@ -179,7 +186,7 @@ impl Engine {
     pub fn skin_sound(&self) -> Vec<u8> {
         self.skin
             .lock()
-            .map(|skin| skin.sound.clone())
+            .map(|mut skin| skin.listen())
             .unwrap_or_default()
     }
 
@@ -308,7 +315,7 @@ fn run(
     app.mobile = true;
     // TestBackend never fails (its error type is uninhabited).
     let Ok(mut terminal) = Terminal::new(TestBackend::new(cols, rows));
-    let frame_budget = Duration::from_millis(33);
+    let mut visible = true;
     let mut last_tick = Instant::now();
     let mut last_save = Instant::now();
     let mut seq = 0u64;
@@ -334,6 +341,7 @@ fn run(
                 Ok(Input::Playing(playing)) => app.set_playing(playing),
                 Ok(Input::Duck(gain)) => app.duck(gain),
                 Ok(Input::Update(status)) => app.update_status = status,
+                Ok(Input::Visible(on)) => visible = on,
                 Ok(Input::Command(json)) => {
                     crate::skin::command(&mut app, &json);
                     exporter.hurry();
@@ -351,9 +359,13 @@ fn run(
             last_save = Instant::now();
         }
 
-        app.tick(dt);
         let themed = app.config.theme != TERMINAL;
-        if themed {
+        let listened = !themed || skin.lock().is_ok_and(|skin| skin.listened());
+        app.analyze = visible && listened;
+        app.tick(dt);
+        if !visible {
+            // Nothing to show.
+        } else if themed {
             exporter.export(&mut app, skin);
         } else {
             let Ok(_) = terminal.draw(|f| ui::draw(f, &mut app));
@@ -372,7 +384,7 @@ fn run(
         if let Some(request) = app.platform_request.take() {
             *REQUEST.lock().unwrap_or_else(|e| e.into_inner()) = Some(request);
         }
-        if !themed {
+        if visible && !themed {
             std::mem::swap(&mut *frame.lock().unwrap(), &mut out);
         }
 
@@ -397,8 +409,16 @@ fn run(
         }
 
         let elapsed = start.elapsed();
+        // Input wakes the loop early, so touches and headset buttons feel immediate anyway.
+        let frame_budget = Duration::from_millis(match (visible, listened) {
+            // Visualizers on the phone are drawn sixty times a second.
+            (true, true) if themed => 16,
+            (true, true) => 33,
+            (true, false) => 50,
+            (false, _) if now.lock().is_ok_and(|now| now.playing) => 100,
+            (false, _) => 400,
+        });
         let timeout = frame_budget.saturating_sub(elapsed);
-        // Wake early for input so touches feel immediate.
         if let Ok(input) = rx.recv_timeout(timeout) {
             match input {
                 Input::Event(event) => ui::input::handle_event(&mut app, event),
@@ -413,6 +433,7 @@ fn run(
                 Input::Playing(playing) => app.set_playing(playing),
                 Input::Duck(gain) => app.duck(gain),
                 Input::Update(status) => app.update_status = status,
+                Input::Visible(on) => visible = on,
                 Input::Command(json) => {
                     crate::skin::command(&mut app, &json);
                     exporter.hurry();

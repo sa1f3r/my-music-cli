@@ -13,6 +13,7 @@ class Stage {
     this.look = { v: '#fff', v2: '#fff', va: '#fff', hub: '#fff', bars: 28 };
     this.mode = { cover: 0, glyph: 2, visualizer: 0 };
     this.names = ['', ''];
+    this.sheets = { full: {}, low: {} };
     this.progress = 0;
   }
 
@@ -282,17 +283,36 @@ class Stage {
       g.imageSmoothingEnabled = false; g.drawImage(b, cx - w / 2, cy - h / 2, w, h); g.imageSmoothingEnabled = true;
       return;
     }
-    const d = q.getImageData(0, 0, cols, rows).data;
+    const shot = q.getImageData(0, 0, cols, rows), d = shot.data;
     const lo = Math.min(.3, this.range[0] * .62), hi = Math.max(lo + .25, this.range[1] * .96);
-    g.font = `700 ${small ? 5.8 : 8.4}px monospace`; g.textAlign = 'center'; g.textBaseline = 'middle';
-    const cw = w / cols, ch = h / rows;
-    for (let y = 0, i = 0; y < rows; y++) for (let x = 0; x < cols; x++, i += 4) {
-      if (d[i + 3] < 90) continue;
-      const max = Math.max(d[i], d[i + 1], d[i + 2]);
-      const L = ((d[i] * .3 + d[i + 1] * .6 + d[i + 2] * .1 + max) / 510 - lo) / (hi - lo);
-      g.fillStyle = `rgb(${Math.min(255, d[i] * 1.3 + 18 | 0)},${Math.min(255, d[i + 1] * 1.3 + 18 | 0)},${Math.min(255, d[i + 2] * 1.3 + 18 | 0)})`;
-      g.fillText(Stage.GLYPHS[Math.max(1, Math.min(9, 1 + L * 9.5 | 0))], cx - w / 2 + (x + .5) * cw, cy - h / 2 + (y + .5) * ch);
+    // Three thousand signs a frame: written row by row in one colour, then tinted all at once
+    // with the little picture itself, one pixel per sign.
+    const cw = w / cols, ch = h / rows, k = Math.min(2, window.devicePixelRatio || 1);
+    const layer = this.signs ??= document.createElement('canvas');
+    layer.width = Math.ceil(w * k); layer.height = Math.ceil(h * k);
+    const m = layer.getContext('2d');
+    m.setTransform(k, 0, 0, k, 0, 0);
+    m.font = `700 ${small ? 5.8 : 8.4}px monospace`; m.textBaseline = 'middle'; m.fontKerning = 'none'; m.fillStyle = '#fff';
+    const wide = m.measureText('0').width;
+    m.letterSpacing = `${cw - wide}px`;
+    for (let y = 0, i = 0; y < rows; y++) {
+      let line = '';
+      for (let x = 0; x < cols; x++, i += 4) {
+        if (d[i + 3] < 90) { line += ' '; continue; }
+        const max = Math.max(d[i], d[i + 1], d[i + 2]);
+        const L = ((d[i] * .3 + d[i + 1] * .6 + d[i + 2] * .1 + max) / 510 - lo) / (hi - lo);
+        line += Stage.GLYPHS[Math.max(1, Math.min(9, 1 + L * 9.5 | 0))];
+        for (let c = 0; c < 3; c++) d[i + c] = d[i + c] * 1.3 + 18;
+        d[i + 3] = 255;
+      }
+      if (line.trim()) m.fillText(line, (cw - wide) / 2, (y + .5) * ch);
     }
+    q.setTransform(1, 0, 0, 1, 0, 0);
+    q.putImageData(shot, 0, 0);
+    m.globalCompositeOperation = 'source-in';
+    m.imageSmoothingEnabled = false;
+    m.drawImage(b, 0, 0, w, h);
+    g.drawImage(layer, cx - w / 2, cy - h / 2, layer.width / k, layer.height / k);
   }
 
   paint(g, S) {
@@ -388,29 +408,33 @@ class Stage {
       shadow.addColorStop(0, 'rgba(0,0,0,.55)'); shadow.addColorStop(1, 'rgba(0,0,0,0)');
       g.fillStyle = shadow; g.beginPath(); g.arc(0, 0, w, 0, 7); g.fill(); g.restore();
     }
-    const key = this.names.join('\n');
-    if (this.caseOf !== this.tex || this.caseKey !== key) { this.caseOf = this.tex; this.caseKey = key; this.cards(); }
-    const back = this.sheet('back', 480, 624);
+    // Signs and big pixels are put together in ordinary memory. Sheets kept by the graphics chip would
+    // travel back from it for every column (ten frames a second), so these modes have small sheets of their own.
+    const low = this.mode.glyph !== 2, key = this.names.join('\n') + low;
+    if (this.caseOf !== this.tex || this.caseKey !== key) { this.caseOf = this.tex; this.caseKey = key; this.cards(low); }
+    const back = this.sheet('back', 480, 624, low);
     back.fillStyle = '#7d8b92'; back.fillRect(0, 0, 480, 624);
     back.save(); back.translate(240, 312); back.rotate(Math.PI / 2); this.cassette(back, 590); back.restore();
     back.fillStyle = 'rgba(255,255,255,.12)'; back.beginPath(); back.moveTo(0, 0); back.lineTo(300, 0); back.lineTo(0, 390); back.fill();
     this.rim(back, 480, 624);
-    this.box(g, this.front, .75, .975, .17, K, '#f4f5f1', this.back, this.spine);
+    const { front, back: tape, spine } = this.sheets[low ? 'low' : 'full'];
+    this.box(g, front, .75, .975, .17, K, '#f4f5f1', tape, spine);
   }
 
-  sheet(name, w, h) {
-    const c = this[name] ??= document.createElement('canvas');
-    if (c.width !== w) { c.width = w; c.height = h; }
-    const g = c.getContext('2d');
-    g.setTransform(1, 0, 0, 1, 0, 0); g.clearRect(0, 0, w, h);
+  sheet(name, w, h, low) {
+    const k = low ? .25 : 1, set = this.sheets[low ? 'low' : 'full'];
+    const c = set[name] ??= Object.assign(document.createElement('canvas'), { width: Math.round(w * k), height: Math.round(h * k) });
+    const g = c.getContext('2d', { willReadFrequently: !!low });
+    g.imageSmoothingQuality = low ? 'medium' : 'low';
+    g.setTransform(k, 0, 0, k, 0, 0); g.clearRect(0, 0, w, h);
     return g;
   }
 
   rim(g, w, h) { g.strokeStyle = 'rgba(255,255,255,.6)'; g.lineWidth = 8; g.strokeRect(4, 4, w - 8, h - 8); }
 
-  cards() {
+  cards(low) {
     const [artist, album] = this.names, font = '"Roboto Condensed", sans-serif';
-    const f = this.sheet('front', 480, 624);
+    const f = this.sheet('front', 480, 624, low);
     f.fillStyle = '#f4f5f1'; f.fillRect(0, 0, 480, 624); f.drawImage(this.tex, 0, 0, 480, 480);
     f.fillStyle = '#ff5a1f'; f.fillRect(0, 480, 480, 16);
     f.fillStyle = '#1c1f20'; f.textBaseline = 'alphabetic'; f.textAlign = 'left';
@@ -419,7 +443,7 @@ class Stage {
     const gloss = f.createLinearGradient(0, 0, 480, 624);
     for (const [at, alpha] of [[0, .34], [.3, .05], [.301, 0], [1, 0]]) gloss.addColorStop(at, `rgba(255,255,255,${alpha})`);
     f.fillStyle = gloss; f.fillRect(0, 0, 480, 624); this.rim(f, 480, 624);
-    const s = this.sheet('spine', 110, 624);
+    const s = this.sheet('spine', 110, 624, low);
     s.fillStyle = '#f4f5f1'; s.fillRect(0, 0, 110, 624); s.fillStyle = '#ff5a1f'; s.fillRect(0, 0, 110, 58); s.fillRect(0, 600, 110, 24);
     s.save(); s.translate(55, 78); s.rotate(Math.PI / 2); s.fillStyle = '#1c1f20'; s.textAlign = 'left'; s.textBaseline = 'middle';
     s.font = `700 58px ${font}`; s.fillText([artist, album].filter(Boolean).join(' · '), 0, 4, 505); s.restore();

@@ -57,6 +57,9 @@ object Native {
     /** The chosen look: "terminal", a themed screen, or "" until the settings are read. */
     external fun theme(): String
 
+    /** On the screen or in the background, where only the music is looked after. */
+    external fun visible(visible: Boolean)
+
     /** Themed screens (src/skin.rs): a command, what changed after a revision, the sound right now. */
     external fun skinCommand(json: String)
     external fun skinSince(after: Long): String?

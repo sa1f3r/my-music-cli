@@ -23,6 +23,7 @@ import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -35,6 +36,8 @@ class MainActivity : Activity() {
     private var root: LinearLayout? = null
     private var terminal: TerminalView? = null
     private var skin: SkinView? = null
+    /** How the app looked last time, to start in the same colours at once. */
+    private val looks by lazy { getSharedPreferences("looks", MODE_PRIVATE) }
     private val clock = Handler(Looper.getMainLooper())
     private val font: Typeface by lazy { Fonts.regular(this) }
 
@@ -42,6 +45,8 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         window.statusBarColor = BG
         window.navigationBarColor = BG
+        // The manifest starts upright, so that a lying phone does not turn the screen twice.
+        holdUpright()
     }
 
     override fun onResume() {
@@ -51,6 +56,7 @@ class MainActivity : Activity() {
             return
         }
         if (root == null) startPlayer()
+        Native.visible(true)
         skin?.onResume()
         clock.removeCallbacks(watch)
         watch.run()
@@ -60,6 +66,7 @@ class MainActivity : Activity() {
     override fun onStop() {
         super.onStop()
         clock.removeCallbacks(watch)
+        if (root != null) Native.visible(false)
         skin?.onPause()
         Updater.onStop(this)
     }
@@ -147,6 +154,11 @@ class MainActivity : Activity() {
         }
         root = box
         setContentView(box)
+        if (looks.getBoolean(THEMED, true)) {
+            paintBars(looks.getInt(TOP, WOOD), looks.getInt(BOTTOM, WOOD))
+            // The page takes longest to start: do not wait until the player has read its settings.
+            showSkin()
+        }
     }
 
     /** Looks after the player: the chosen theme, requests to the phone, the end. */
@@ -167,7 +179,7 @@ class MainActivity : Activity() {
                 "terminal" -> if (terminal == null) showTerminal()
                 else -> if (skin == null) showSkin()
             }
-            clock.postDelayed(this, 150)
+            clock.postDelayed(this, 250)
         }
     }
 
@@ -176,6 +188,7 @@ class MainActivity : Activity() {
         root.removeAllViews()
         skin?.close()
         skin = null
+        looks.edit().putBoolean(THEMED, false).apply()
         paintBars(BG, BG)
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         val term = TerminalView(this)
@@ -190,7 +203,10 @@ class MainActivity : Activity() {
 
     private fun showSkin() {
         val root = root ?: return
-        val view = SkinView.create(this, ::paintBars)
+        val view = SkinView.create(this) { top, bottom ->
+            paintBars(top, bottom)
+            looks.edit().putInt(TOP, top).putInt(BOTTOM, bottom).apply()
+        }
         if (view == null) {
             Toast.makeText(this, "Для новых тем обнови «Android System WebView» в Google Play", Toast.LENGTH_LONG).show()
             Native.skinCommand("""{"do":"theme","value":"terminal"}""")
@@ -199,32 +215,44 @@ class MainActivity : Activity() {
         root.removeAllViews()
         terminal = null
         skin = view
+        // The page and, over it, the pictures the phone draws itself.
+        val both = FrameLayout(this)
+        both.addView(view, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        view.layer = StageLayer(view, both)
         view.onGone = {
-            root.removeView(view)
+            root.removeView(both)
             view.close()
             if (skin === view) skin = null
         }
-        // Phones stay upright: the themes are drawn for a tall screen. Tablets turn freely.
-        if (resources.configuration.smallestScreenWidthDp < 600) {
-            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-        }
-        root.addView(view, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        looks.edit().putBoolean(THEMED, true).apply()
+        holdUpright()
+        root.addView(both, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         view.open()
         view.requestFocus()
+    }
+
+    /** Phones stay upright: the themes are drawn for a tall screen. Tablets turn freely. */
+    private fun holdUpright() {
+        requestedOrientation = if (resources.configuration.smallestScreenWidthDp < 600) {
+            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
     }
 
     /** The space under the system bars continues the screen. */
     @Suppress("DEPRECATION") // Ignored since Android 15, where the root view shows through.
     private fun paintBars(top: Int, bottom: Int) {
         val root = root ?: return
-        // The page covers the middle, so two halves are enough.
+        // The bottom colour lies only under the navigation bar: the rest is seen while the page starts.
         root.background = object : Drawable() {
             private val paint = Paint()
 
             override fun draw(canvas: Canvas) {
                 val b = bounds
-                canvas.drawRect(b.left.toFloat(), b.top.toFloat(), b.right.toFloat(), b.exactCenterY(), paint.apply { color = top })
-                canvas.drawRect(b.left.toFloat(), b.exactCenterY(), b.right.toFloat(), b.bottom.toFloat(), paint.apply { color = bottom })
+                val edge = (b.bottom - root.paddingBottom).toFloat()
+                canvas.drawRect(b.left.toFloat(), b.top.toFloat(), b.right.toFloat(), edge, paint.apply { color = top })
+                canvas.drawRect(b.left.toFloat(), edge, b.right.toFloat(), b.bottom.toFloat(), paint.apply { color = bottom })
             }
 
             override fun setAlpha(alpha: Int) {}
@@ -302,6 +330,10 @@ class MainActivity : Activity() {
     }
 
     companion object {
+        private const val THEMED = "themed"
+        private const val TOP = "top"
+        private const val BOTTOM = "bottom"
+        private val WOOD = Color.rgb(0x6e, 0x42, 0x26)
         val BG = Color.rgb(12, 12, 12)
         val KEYS_BG = Color.rgb(20, 22, 28)
         val FG = Color.rgb(204, 204, 204)

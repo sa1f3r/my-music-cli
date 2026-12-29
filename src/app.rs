@@ -80,6 +80,8 @@ pub struct App {
     pub audio: AudioEngine,
     pub snapshot: PlaybackSnapshot,
     pub analyzer: AudioAnalyzer,
+    /// Off while nobody sees a visualizer (the phone app in the background, lists).
+    pub analyze: bool,
     /// Afterglow of the waveform visualizers between frames.
     pub vis_glow: crate::ui::scope::DotGlow,
     pub cover: CoverRenderer,
@@ -230,6 +232,7 @@ impl App {
             audio,
             snapshot,
             analyzer,
+            analyze: true,
             vis_glow: Default::default(),
             cover: CoverRenderer::new(),
             graphics: Default::default(),
@@ -606,7 +609,9 @@ impl App {
 
         self.refresh_prefetch_near_eof();
         self.prefetch_mix();
-        self.analyzer.update(dt_secs, is_playing);
+        if self.analyze {
+            self.analyzer.update(dt_secs, is_playing);
+        }
 
         self.drain_library_events();
     }

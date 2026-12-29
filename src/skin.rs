@@ -43,6 +43,8 @@ pub struct Skin {
     parts: Vec<(&'static str, u64, String)>,
     /// When the screens last asked for news: with the app in the background nothing is prepared.
     asked: Option<Instant>,
+    /// When a visualizer last took the sound.
+    heard: Option<Instant>,
     /// Bands, waveform and stereo samples of the current moment, one byte each.
     pub sound: Vec<u8>,
 }
@@ -64,6 +66,18 @@ impl Skin {
     }
 
     /// `{"rev":N,"player":{…},…}` with the parts newer than `after`, or nothing new.
+    /// The sound of this moment for a visualizer on screen.
+    pub fn listen(&mut self) -> Vec<u8> {
+        self.heard = Some(Instant::now());
+        self.sound.clone()
+    }
+
+    /// A visualizer is on screen: without one the spectrum is not worked out at all.
+    pub fn listened(&self) -> bool {
+        self.heard
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(500))
+    }
+
     pub fn since(&mut self, after: u64) -> Option<String> {
         self.asked = Some(Instant::now());
         // After a restart the web view may hold a revision from the previous engine.

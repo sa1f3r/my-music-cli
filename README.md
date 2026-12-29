@@ -115,6 +115,7 @@ powershell -ExecutionPolicy Bypass -File android\build.ps1
 | `android/app/.../LoginActivity.kt` | Страница входа Google и передача cookies плееру |
 | `android/app/.../Updater.kt` | Автообновление из релизов GitHub |
 | `android/app/.../SkinView.kt` | Темы: страница из `assets/skin` поверх того же плеера, звуки кнопок |
+| `android/app/.../StageLayer.kt`, `StagePainter.kt` | Обложки и эквалайзеры тем, 60 кадров в секунду и больше |
 | `android/themes/` | Описание тем: устройство, палитры, правила |
 | `android/app/.../YtDlp.kt` | Распаковка, ежедневное обновление и выбор рабочей версии yt-dlp |
 | `android/build.ps1`, `android/setup-sdk.ps1` | Сборка APK и первичная настройка SDK |

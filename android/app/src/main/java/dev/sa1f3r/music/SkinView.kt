@@ -6,6 +6,7 @@ import android.graphics.Color
 import android.media.AudioAttributes
 import android.media.SoundPool
 import android.net.Uri
+import android.os.PowerManager
 import android.util.LruCache
 import android.webkit.JavascriptInterface
 import android.webkit.RenderProcessGoneDetail
@@ -16,6 +17,7 @@ import android.webkit.WebViewClient
 import java.io.ByteArrayInputStream
 import java.net.URL
 import javax.net.ssl.HttpsURLConnection
+import kotlin.math.roundToInt
 
 /**
  * The themed screens: a local page (assets/skin) over the same Rust player. Nothing is loaded
@@ -28,6 +30,16 @@ class SkinView(context: Context, private val onBars: (Int, Int) -> Unit) : WebVi
 
     private val sounds = Sounds(context)
 
+    /** Draws the moving pictures over the page. */
+    var layer: StageLayer? = null
+
+    private val choices = context.getSharedPreferences("looks", Context.MODE_PRIVATE)
+
+    /** Frames a second for covers and visualizers. */
+    @Volatile
+    var smoothness = choices.getInt("fps", 60)
+        private set
+
     @Volatile
     private var size = ""
 
@@ -37,7 +49,9 @@ class SkinView(context: Context, private val onBars: (Int, Int) -> Unit) : WebVi
     }
 
     init {
-        setBackgroundColor(MainActivity.BG)
+        // The colour of the theme behind shows through until the page is drawn.
+        setBackgroundColor(Color.TRANSPARENT)
+        alpha = HIDDEN
         overScrollMode = OVER_SCROLL_NEVER
         isVerticalScrollBarEnabled = false
         isHorizontalScrollBarEnabled = false
@@ -58,10 +72,23 @@ class SkinView(context: Context, private val onBars: (Int, Int) -> Unit) : WebVi
 
     fun open() = loadUrl("$ORIGIN/skin/index.html")
 
+    /** The page has dressed: show it as soon as it is really drawn. */
+    private fun reveal() = postVisualStateCallback(
+        0,
+        object : VisualStateCallback() {
+            override fun onComplete(requestId: Long) {
+                // An opaque page is cheaper to draw: transparency was only for the start.
+                animate().alpha(1f).setDuration(200).withEndAction { setBackgroundColor(MainActivity.BG) }.start()
+            }
+        },
+    )
+
     /** Back button; [nothing] runs when the page had nothing to close. */
     fun back(nothing: () -> Unit) = evaluateJavascript("App.back()") { if (it != "true") nothing() }
 
     fun close() {
+        layer?.close()
+        layer = null
         sounds.release()
         stopLoading()
         destroy()
@@ -84,6 +111,32 @@ class SkinView(context: Context, private val onBars: (Int, Int) -> Unit) : WebVi
         @JavascriptInterface
         fun heard(): String = Native.skinSound()
 
+        /** The phone saves power: pictures move at half the speed. */
+        @JavascriptInterface
+        fun saving(): Boolean = context.getSystemService(PowerManager::class.java).isPowerSaveMode
+
+        /** What the phone draws over the page now, null for nothing (app.js, lend). */
+        @JavascriptInterface
+        fun stage(json: String?) {
+            layer?.show(json)
+        }
+
+        /** Angle and speed of the record, to go on from the same place. */
+        @JavascriptInterface
+        fun place(): String = layer?.place() ?: "0 0"
+
+        @JavascriptInterface
+        fun fps(): Int = smoothness
+
+        @JavascriptInterface
+        fun fpsMost(): Int = display?.supportedModes?.maxOf { it.refreshRate }?.roundToInt() ?: 60
+
+        @JavascriptInterface
+        fun setFps(value: Int) {
+            smoothness = value.coerceIn(30, 120)
+            choices.edit().putInt("fps", smoothness).apply()
+        }
+
         /** Size of the page in dp: "width height". */
         @JavascriptInterface
         fun size(): String = size
@@ -95,7 +148,10 @@ class SkinView(context: Context, private val onBars: (Int, Int) -> Unit) : WebVi
         @JavascriptInterface
         fun bars(top: String, bottom: String) {
             val colors = runCatching { Color.parseColor(top) to Color.parseColor(bottom) }.getOrNull() ?: return
-            post { onBars(colors.first, colors.second) }
+            post {
+                onBars(colors.first, colors.second)
+                if (alpha == HIDDEN) reveal()
+            }
         }
     }
 
@@ -220,6 +276,8 @@ class SkinView(context: Context, private val onBars: (Int, Int) -> Unit) : WebVi
     }
 
     companion object {
+        /** Not zero: a fully transparent view is never drawn, and the page would wait for that. */
+        private const val HIDDEN = 0.01f
         private const val ORIGIN = "https://appassets.androidplatform.net"
         private val THUMBS = listOf("ytimg.com", "googleusercontent.com", "ggpht.com")
 

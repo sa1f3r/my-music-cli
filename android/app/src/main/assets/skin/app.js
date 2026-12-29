@@ -15,8 +15,11 @@ const App = (() => {
   let rev = 0, theme = '', palette = -1, look = {}, view = null, screen = '', heardAt = 0, tops = {}, typing = 0;
 
   const send = (what, value, more) => Phone.command(JSON.stringify({ do: what, value, ...more }));
-  const act = (what, value) => () => { send(what, value); poll(); };
+  // The answer to a tap comes within a frame or two: do not wait for the usual tenth of a second.
+  const soon = () => { setTimeout(poll, 20); setTimeout(poll, 50); };
+  const act = (what, value) => () => { send(what, value); soon(); };
   const show = (page) => () => { if (page === 'settings') send('settings'); V.page = page; render(); };
+  const fps = () => Phone.fps?.() || 30;
   const clock = (ms) => { const s = Math.max(0, Math.floor(ms / 1000)); const m = Math.floor(s / 60); return (m >= 60 ? Math.floor(m / 60) + ':' + String(m % 60).padStart(2, '0') : m) + ':' + String(s % 60).padStart(2, '0'); };
   const picture = (id, side) => (id ? `/cover/${id}?s=${side}` : '');
   const remote = (url) => (url ? '/thumb?u=' + encodeURIComponent(url.replace(/=w\d+-h\d+/, '=w320-h320').replace(/=s\d+/, '=s320')) : '');
@@ -95,7 +98,7 @@ const App = (() => {
         wide: S.youtube.covers ? '' : 'grid-template-columns:minmax(0,1fr);gap:0;padding:0',
         items: shelf.items.map(([id, title, sub, img, dur, saved], card) => ({
           title, sub, img: remote(img) || FOLDER, on: !!id && id === S.player.id,
-          dur: saved ? '✓ скачано' : dur ? clock(dur) : id || S.youtube.covers ? '' : '›', pick: () => { send('ytOpen', i, { card }); poll(); },
+          dur: saved ? '✓ скачано' : dur ? clock(dur) : id || S.youtube.covers ? '' : '›', pick: () => { send('ytOpen', i, { card }); soon(); },
         })),
       }));
       tube.id = S.player.id;
@@ -144,10 +147,10 @@ const App = (() => {
       arm: `rotate(${p.cover === 0 && p.id ? 4 + (dur ? Math.round(ms / dur * 170) / 10 : 0) : -14}deg)`,
       vec: kind === 4, line: kind === 0 || kind === 2, noStrip: kind === 1 || kind === 3 || kind === 5,
       ...text, lyrB: () => { V.text = false; act('lyrics')(); }, lyrA: p.showLyrics ? 'Убрать текст песни' : 'Показать текст песни',
-      main: !V.text, full: V.text, txT: () => { V.text = !V.text; render(); }, lines: V.text ? sheetLines(text.lineAt) : [],
+      main: !V.text, full: V.text, txT: () => { takeBack(); Motion.turn('fade', () => { V.text = !V.text; paint(); }); }, lines: V.text ? sheetLines(text.lineAt) : [],
       // around the lists
       tabs: keep('tabs', [tab, V.page], () => choice(['Музыка', 'YouTube', 'Радио'], V.page === 'settings' ? -1 : tab, (i) => () => { V.page = 'list'; act('tab', ['local', 'youtube', 'radio'][i])(); render(); })),
-      settingsOn: V.page === 'settings' ? 'page' : null, openSettings: show('settings'), openPlayer: show('player'), close: show('list'),
+      settingsOn: V.page === 'settings', openSettings: show('settings'), openPlayer: show('player'), close: show('list'),
       views: keep('views', l.view, () => choice(['Треки', 'Альбомы', 'Артисты', 'Плейлисты'], l.view, (i) => () => { V.top = 0; act('view', i)(); })),
       q: search, setQ: (e) => { const q = e.target.value; clearTimeout(typing); typing = setTimeout(() => { V.top = 0; act('search', q)(); }, 150); },
       find: (e) => { e.preventDefault?.(); if (e.key && e.key !== 'Enter') return; clearTimeout(typing); send('search', e.target.value); act('submit')(); e.target.blur(); },
@@ -171,6 +174,7 @@ const App = (() => {
       snd: !!s.sounds, sndT: act('sounds'), upd: !!s.autoUpdate, updT: act('autoUpdate'), updS: s.update || '', updN: act('update'), pitch: !!s.keepPitch, pitchT: act('keepPitch'),
       fmt: keep('fmt', s.mp3, () => choice(['opus', 'mp3'], s.mp3 ? 1 : 0, (i) => () => { if ((i === 1) !== s.mp3) act('format')(); })),
       folder: s.folder || 'не выбрана', pickFolder: act('folder'), rescan: act('rescan'), device: s.device || 'системный', manyDevices: s.devices?.length > 0,
+      smooth: `${fps()} кадров в секунду`, nextSmooth: () => { const all = [30, 60, 120].filter((n) => n <= Math.max(60, Phone.fpsMost?.() || 60)); Phone.setFps?.(all[(all.indexOf(fps()) + 1) % all.length]); render(); },
       nextDevice: () => { const all = ['', ...(s.devices || [])]; act('device', all[(all.indexOf(s.device || '') + 1) % all.length])(); },
       signL: s.signedIn ? 'Выйти из YouTube' : 'Войти в YouTube', signT: act(s.signedIn ? 'signOut' : 'signIn'), account: s.signedIn ? s.account : '', accountN: s.accountNote || '',
       path: s.picker?.path || '', places: keep('places', s.picker?.places, () => (s.picker?.places || []).map(([label, path]) => ({ label, pick: act('folderGo', path) }))),
@@ -192,25 +196,57 @@ const App = (() => {
   const root = document.getElementById('screen');
   let templates = {}, canvases = {}, lastLine = -1, touchedText = 0;
 
+  let turning = false;
   function render() {
-    if (!templates.player) return;
+    if (!templates.player || turning) return;
+    const next = wantedScreen();
+    if (!view || screen === next) { paint(); return; }
+    turning = true;
+    takeBack();
+    Motion.turn(next === 'player' ? 'up' : screen === 'player' ? 'down' : 'fade', () => { turning = false; paint(); });
+  }
+
+  function paint() {
     const next = wantedScreen(), where = next + JSON.stringify([S.local.view, S.local.crumbs]);
     if (screen !== next) {
       view?.remove(); view = null; screen = next; root.dataset.screen = next;
     }
     if (V.where !== where) {
       // Every list remembers where it was scrolled to.
-      tops[V.where] = V.top; V.where = where; V.top = tops[where] || 0; V.restore = true;
+      tops[V.where] = V.top; V.where = where; V.top = tops[where] || 0; V.restore = true; V.fresh = true;
     }
     V.columns = next === 'albums' ? look.columns || 2 : 1;
     const scope = values();
     if (!view) { view = View.mount(templates[next], root); watch(); }
     view.update(scope);
+    Motion.follow(root, next);
+    soften(scope);
     bars(next);
+    const seen = canvases;
     canvases = { stage: root.querySelector('[data-r=stage]'), strip: root.querySelector('[data-r=strip]') };
+    if (canvases.stage !== seen.stage || canvases.strip !== seen.strip) moved = true;
+    stage.progress = S.player.dur ? position() / S.player.dur : 0;
+    lend(scope);
     wake();
     measureList();
     followLyrics(scope.lineAt);
+  }
+
+  // What was replaced on the spot appears softly: the next line of a song, another cover, a list.
+  let shown = {};
+  function soften(scope) {
+    const p = S.player, now = { line: scope.lineAt, song: p.id, cover: [p.id, p.cover, p.glyph, p.visualizer].join(), strip: [p.glyph, p.visualizer].join(), play: scope.playing };
+    const changed = (key) => shown[key] !== undefined && shown[key] !== now[key];
+    if (screen === 'player') {
+      if (changed('line') && changed('song') === false) Motion.appear(root.querySelectorAll('.ly>*'), 8);
+      if (changed('song')) Motion.appear(root.querySelectorAll('h1'), 6);
+      if (changed('cover')) Motion.appear([root.querySelector('[data-r=stage]')], 0, 380);
+      if (changed('strip')) Motion.appear([root.querySelector('[data-r=strip]')], 0, 300);
+    }
+    if (changed('play')) Motion.appear(root.querySelectorAll('[aria-label=Пауза] svg,[aria-label=Играть] svg'), 0, 180);
+    if (V.fresh && S.rowsRev !== V.freshRev) { V.fresh = false; V.freshRev = S.rowsRev; Motion.appear([root.querySelector('[data-items]')], 10, 200); }
+    if (changed('cover') || changed('strip')) moved = true;
+    shown = now;
   }
 
   // The system bars continue the screen: its top colour above, its bottom colour below.
@@ -264,7 +300,7 @@ const App = (() => {
     rev = news.rev;
     if (news.player) {
       heardAt = performance.now();
-      if (news.player.id !== S.player.id || !stage.asked) { stage.asked = true; stage.load(picture(news.player.id, 640) || '/none'); }
+      if (news.player.id !== S.player.id || !stage.asked) { stage.asked = true; stage.load(picture(news.player.id, 640) || '/none').then(() => { moved = true; }); }
       if (news.player.status && news.player.status !== S.player.status) toast(news.player.status);
     }
     if (news.rows) S.rowsRev = rev;
@@ -286,19 +322,36 @@ const App = (() => {
       theme = id;
       const page = new DOMParser().parseFromString(await (await fetch(`themes/${id}.html`)).text(), 'text/html');
       if (theme !== id) return;
-      document.getElementById('theme').textContent = page.querySelector('style').textContent;
-      templates = Object.fromEntries([...page.querySelectorAll('template')].map((t) => [t.id, t.innerHTML]));
-      look = JSON.parse(page.getElementById('look').textContent);
-      view?.remove(); view = null; screen = ''; palette = -1;
+      await fontsOf(page);
+      Motion.turn('fade', () => wear(page, index));
+      return;
     }
-    if (index !== palette) {
-      palette = index;
-      root.className = 'p' + index;
-      const css = getComputedStyle(root), colour = (name) => css.getPropertyValue(name).trim();
-      stage.look = { ...look, v: colour('--v'), v2: colour('--v2') || colour('--v'), va: colour('--va') };
-      V.bars = '';
-    }
-    render();
+    if (index !== palette) Motion.turn('fade', () => { colour(index); paint(); });
+  }
+
+  // The letters of a theme are read before it is shown, so they do not jump.
+  const fontsOf = (page) => {
+    const names = [...new Set(page.querySelector('style').textContent.match(/Handjet|Jost|Roboto Condensed|Tiny5/g))];
+    return Promise.race([Promise.all(names.map((n) => document.fonts.load(`500 16px "${n}"`, 'Aя'))), new Promise((ok) => setTimeout(ok, 600))]);
+  };
+
+  function wear(page, index) {
+    document.getElementById('theme').textContent = page.querySelector('style').textContent;
+    templates = Object.fromEntries([...page.querySelectorAll('template')].map((t) => [t.id, t.innerHTML]));
+    look = JSON.parse(page.getElementById('look').textContent);
+    view?.remove(); view = null; screen = '';
+    Motion.forget(); shown = {};
+    colour(index);
+    paint();
+  }
+
+  function colour(index) {
+    palette = index;
+    root.className = 'p' + index;
+    const css = getComputedStyle(root), get = (name) => css.getPropertyValue(name).trim();
+    stage.look = { ...look, v: get('--v'), v2: get('--v2') || get('--v'), va: get('--va') };
+    V.bars = '';
+    moved = true;
   }
 
   // ---- size: themes are drawn 390 wide; short screens get a wider page, so everything fits ----
@@ -317,33 +370,79 @@ const App = (() => {
     if (box) box.style.setProperty('--fit', Math.min(1.25, box.clientWidth / 390, box.clientHeight / 382));
   }
 
+  // ---- the phone itself draws the moving pictures (StageLayer.kt): sixty frames there cost less
+  // than thirty on a page. The page draws them only while screens change, and on phones without it.
+
+  let given = '', lent = false;
+  const hex = (c) => { const n = (c.match(/[\d.]+/g) || []).map(Number); return c[0] === '#' ? (c.length < 6 ? '#' + [...c.slice(1, 4)].map((x) => x + x).join('') : c) : '#' + [Math.round((n[3] ?? 1) * 255), n[0] | 0, n[1] | 0, n[2] | 0].map((x) => x.toString(16).padStart(2, '0')).join(''); };
+  function lend(scope) {
+    const p = S.player, c = canvases.stage;
+    if (!Phone.stage || screen !== 'player' || !c || turning || Motion.busy || document.hidden) return;
+    const spot = (x) => { const r = x.getBoundingClientRect(); return [r.left, r.top, r.width, r.height, x.clientWidth, x.clientHeight].map((n) => Math.round(n * 100) / 100); };
+    const at = spot(c), k = at[2] / at[4] || 1, over = root.querySelector('svg g[style*=rotate]'), box = over?.closest('svg').getBoundingClientRect();
+    const o = {
+      width: document.documentElement.clientWidth, stage: at, strip: canvases.strip && !scope.noStrip ? spot(canvases.strip) : null,
+      cover: p.cover, glyph: p.glyph, visualizer: p.visualizer, playing: playing(), song: p.id || '', artist: stage.names[0], album: stage.names[1],
+      progress: Math.round(stage.progress * 100) / 100, look: { ...stage.look, v: hex(stage.look.v), v2: hex(stage.look.v2), va: hex(stage.look.va), hub: hex(stage.look.hub), swatches: 0 },
+      arm: over ? [(box.left - at[0]) / k, (box.top - at[1]) / k, parseFloat(scope.arm.slice(7)), ...[0, 1, 2].map((i) => hex(getComputedStyle(over.children[i]).stroke)), hex(getComputedStyle(over.children[3]).fill)] : null,
+      holes: [...root.querySelectorAll('[data-fit] .rb')].map((b) => { const r = b.getBoundingClientRect(); return [(r.left + r.width / 2 - at[0]) / k, (r.top + r.height / 2 - at[1]) / k, (r.width / 2 + 3) / k]; }),
+    };
+    const key = JSON.stringify(o);
+    if (key === given) return;
+    given = key;
+    Phone.stage(JSON.stringify({ ...o, angle: stage.angle, speed: stage.speed }));
+  }
+
+  /** The phone's picture is on the screen: the page's own one under it goes. */
+  function taken() {
+    if (!given) return;
+    lent = true;
+    for (const c of [canvases.stage, canvases.strip]) if (c) { const g = c.getContext('2d'); g.setTransform(1, 0, 0, 1, 0, 0); g.clearRect(0, 0, c.width, c.height); }
+  }
+
+  function takeBack() {
+    if (!given) return;
+    given = '';
+    if (lent) {
+      lent = false;
+      [stage.angle, stage.speed] = Phone.place().split(' ').map(Number);
+      if (S.player.visualizer !== 5) stage.sound(Phone.heard());
+      stage.draw(canvases.stage, canvases.strip);
+    }
+    Phone.stage(null);
+    moved = true;
+    wake();
+  }
+
   let last = 0, moved = true;
   // Runs only while there is something to draw: lists cost nothing between their updates.
-  let running = false;
+  let running = false, saving = false;
   function wake() {
-    if (running || document.hidden || !(canvases.stage || canvases.strip)) return;
-    running = true;
+    if (running || lent || document.hidden || !(canvases.stage || canvases.strip)) return;
+    running = true; saving = Phone.saving();
     requestAnimationFrame(frame);
   }
   function frame(now) {
-    if (document.hidden || !(canvases.stage || canvases.strip)) { running = false; return; }
+    if (lent || document.hidden || !(canvases.stage || canvases.strip)) { running = false; return; }
     // Thirty pictures a second, whatever the screen's own rate is: a 120 Hz phone would do four times the work.
-    setTimeout(() => requestAnimationFrame(frame), 26);
     const dt = Math.min(.1, (now - last) / 1000), on = playing();
     last = now;
     // A stopped picture is drawn once more after everything has settled.
-    const still = !on && Math.abs(stage.speed) < .002 && stage.bands.every((b) => b < .01) && now - heardAt > 500;
+    const p = S.player, resting = p.cover === 2 && !look.tape && p.visualizer === 5;
+    const still = resting || !on && Math.abs(stage.speed) < .002 && stage.bands.every((b) => b < .01) && now - heardAt > 500;
+    // At rest it only looks in now and then.
+    setTimeout(() => requestAnimationFrame(frame), still && !moved ? 150 : saving ? 60 : p.visualizer === 5 ? 34 : 26);
     if (still && !moved) return;
     moved = !still;
     stage.turn(dt, on);
-    stage.sound(Phone.heard());
-    stage.progress = S.player.dur ? position() / S.player.dur : 0;
+    // Without a visualizer nobody needs the spectrum, and the player does not work it out.
+    if (p.visualizer === 5) stage.bands.fill(0); else stage.sound(Phone.heard());
     stage.draw(canvases.stage, canvases.strip);
   }
 
   /** Back button: true if there was something to close. */
   function back() {
-    const step = S.settings.picker ? act('folderClose') : V.page === 'player' && V.text ? () => { V.text = false; render(); }
+    const step = S.settings.picker ? act('folderClose') : V.page === 'player' && V.text ? values().txT
       : V.page !== 'list' ? show('list') : S.player.tab === 'youtube' && S.youtube.back ? act('ytBack') : S.player.tab === 'local' && S.local.place ? act('up') : null;
     step?.();
     return !!step;
@@ -353,11 +452,16 @@ const App = (() => {
     root.addEventListener('click', click);
     window.addEventListener('resize', () => { moved = true; fit(); render(); });
     fit(); poll();
-    setInterval(() => { if (!document.hidden) { fit(); if (!poll() && playing()) render(); } }, 100);
+    // The player needs its clock and words ten times a second, lists only the seconds.
+    const tick = () => {
+      if (!document.hidden) { fit(); if (!poll() && playing()) render(); }
+      setTimeout(tick, screen === 'player' ? 100 : 250);
+    };
+    setTimeout(tick, 100);
     document.fonts.ready.then(() => { stage.caseOf = null; });
-    document.addEventListener('visibilitychange', () => { moved = true; wake(); });
+    document.addEventListener('visibilitychange', () => { if (document.hidden) takeBack(); else { moved = true; wake(); } });
     wake();
   }
-  return { start, back, redraw: () => { moved = true; }, S, V, stage, render };
+  return { start, back, taken, redraw: () => { moved = true; }, S, V, stage, render };
 })();
 App.start();

@@ -17,6 +17,7 @@ import android.media.AudioPlaybackConfiguration
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.session.MediaSessionCompat
@@ -43,6 +44,9 @@ class PlayerService : Service() {
     /** Quietness asked by audio focus, and by a notification heard playing: the lower wins. */
     private var focusDuck = 1f
     private var soundDuck = 1f
+
+    /** The position last given to the system, and when. */
+    private var shownAt = 0L to 0L
 
     /**
      * Android skips the focus request for a notification while the music goes to a remote output
@@ -162,6 +166,11 @@ class PlayerService : Service() {
             requestFocus()
         }
         if (now == prev) return
+        // The system counts the position itself while the music plays: tell it only about changes.
+        val expected = shownAt.let { (position, at) -> if (now?.playing == true) position + SystemClock.elapsedRealtime() - at else position }
+        val same = prev != null && now != null && prev.copy(positionMs = 0) == now.copy(positionMs = 0)
+        if (same && kotlin.math.abs((now?.positionMs ?: 0) - expected) < 1500) return
+        shownAt = (now?.positionMs ?: 0L) to SystemClock.elapsedRealtime()
         if (now != null && (prev == null || prev.title != now.title || prev.artist != now.artist || prev.durationMs != now.durationMs)) {
             session.setMetadata(
                 MediaMetadataCompat.Builder()

@@ -458,6 +458,16 @@ pub unsafe extern "system" fn Java_dev_sa1f3r_music_Native_theme(
     unsafe { new_string(env, &theme()) }
 }
 
+/// The app came to the screen or left it.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_sa1f3r_music_Native_visible(
+    _env: *mut JNIEnv,
+    _class: jclass,
+    visible: u8,
+) {
+    with_engine(|e| e.show(visible != 0));
+}
+
 /// A command of the themed screens, as JSON (src/skin.rs).
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_dev_sa1f3r_music_Native_skinCommand(

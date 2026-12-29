@@ -24,6 +24,8 @@ use std::time::{Duration, Instant};
 
 pub const BLOCK_FRAMES: usize = 256;
 pub const MAX_CHANNELS: usize = 2;
+/// Decoded sound waiting for the device: about half a second at 48 kHz.
+const PCM_BLOCKS: usize = 96;
 
 #[allow(dead_code)]
 #[derive(Clone)]
@@ -364,7 +366,7 @@ fn allocate_output(
         ringbuf::HeapProd<(f32, f32)>,
     ) -> Result<ActiveOutput, String>,
 ) -> Result<OpenedOutput, String> {
-    let (pcm, consumer) = HeapRb::<PcmBlock>::new(96).split();
+    let (pcm, consumer) = HeapRb::<PcmBlock>::new(PCM_BLOCKS).split();
     let (analysis_producer, analysis) = HeapRb::<(f32, f32)>::new(16384).split();
     let output = open(consumer, analysis_producer)?;
     Ok(OpenedOutput {
@@ -388,6 +390,13 @@ fn reconnect_track(
         0
     };
     Ok((decoder, position))
+}
+
+/// How long the queue lasts until it is half empty; commands still wake the thread at once.
+fn refill_wait(queued: usize, sample_rate: u32) -> Duration {
+    let blocks = queued.saturating_sub(PCM_BLOCKS / 2) as u64;
+    let ms = blocks * BLOCK_FRAMES as u64 * 1000 / u64::from(sample_rate.max(1));
+    Duration::from_millis(ms.clamp(2, 200))
 }
 
 fn run_control_loop(
@@ -417,6 +426,9 @@ fn run_control_loop(
     let mut idle_since: Option<Instant> = None;
     let mut active_track_id: Option<TrackId> = None;
     let mut last_reported_ended_gen: u64 = 0;
+    // Half a second of sound is decoded ahead: fill it to the top, then sleep until half is
+    // played, instead of waking for every five milliseconds of it.
+    let mut filling = true;
 
     let (icy_tx, icy_rx) = bounded::<String>(16);
 
@@ -461,15 +473,21 @@ fn run_control_loop(
         let mut pending_vol: Option<f32> = None;
         let mut should_exit = false;
 
-        let poll_timeout = if current.is_some() && playing {
-            Duration::from_millis(2)
+        let queued = prod.occupied_len();
+        if queued <= PCM_BLOCKS / 2 {
+            filling = true;
+        } else if prod.vacant_len() == 0 {
+            filling = false;
+        }
+        let poll_timeout = if current.is_some() && (playing || !filling) {
+            refill_wait(queued, out_info.sample_rate)
         } else {
             Duration::from_millis(15)
         };
 
         let first_cmd = if pending_transition.is_some() {
-            cmd_rx.recv_timeout(Duration::from_millis(1)).ok()
-        } else if current.is_some() && playing && prod.vacant_len() > 4 {
+            cmd_rx.recv_timeout(Duration::from_millis(5)).ok()
+        } else if current.is_some() && playing && filling {
             cmd_rx.try_recv().ok()
         } else {
             cmd_rx.recv_timeout(poll_timeout).ok()
@@ -481,11 +499,14 @@ fn run_control_loop(
             while let Ok(next) = cmd_rx.try_recv() {
                 cmds.push(next);
             }
+            // A seek or another track empties the queue at once: fill it without waiting.
+            filling = true;
         }
 
         if let Some((transition, _, _)) = &pending_transition {
             match shared.transition_status(transition.token) {
                 TransitionStatus::Consumed => {
+                    filling = true;
                     let (transition, playable, decoder) = pending_transition.take().unwrap();
                     let capabilities = decoder.capabilities();
                     let source_format = decoder.source_format().clone();
@@ -505,7 +526,10 @@ fn run_control_loop(
                         generation,
                     });
                 }
-                TransitionStatus::Cancelled => pending_transition = None,
+                TransitionStatus::Cancelled => {
+                    pending_transition = None;
+                    filling = true;
+                }
                 TransitionStatus::Waiting => {}
             }
         }
@@ -894,7 +918,7 @@ fn run_control_loop(
             }
         }
 
-        if current.is_some() && pending_transition.is_none() {
+        if current.is_some() && pending_transition.is_none() && filling {
             let mut pushed = 0;
             while prod.vacant_len() > 0 && pushed < 8 {
                 let step = match current.as_mut() {
