@@ -4,6 +4,7 @@
 
 use crate::app::App;
 use crate::core::types::TransportState;
+use crate::skin::{Exporter, Skin, TERMINAL};
 use crate::ui;
 use crate::ui::terminal_graphics::{NativeImage, TerminalCaps};
 use crossbeam_channel::{Receiver, Sender, unbounded};
@@ -85,10 +86,13 @@ enum Input {
     Duck(f32),
     /// What the app's updater is doing, for the settings page.
     Update(String),
+    /// A command of the themed screens ([`crate::skin`]).
+    Command(String),
 }
 
 /// A request from the player to the phone app: "sign-in" opens Google's page, "update" checks
-/// for a new version or installs the downloaded one, "update-auto" checks quietly.
+/// for a new version or installs the downloaded one, "update-auto" checks quietly, "theme"
+/// switches between the terminal and the themed screens.
 static REQUEST: Mutex<Option<&'static str>> = Mutex::new(None);
 
 /// The auto-update setting: -1 until the config is read, then 0 or 1.
@@ -96,6 +100,13 @@ static AUTO_UPDATE: AtomicI32 = AtomicI32::new(-1);
 
 pub fn auto_update() -> i32 {
     AUTO_UPDATE.load(Ordering::Relaxed)
+}
+
+/// The chosen look, empty until the config is read.
+static THEME: Mutex<String> = Mutex::new(String::new());
+
+pub fn theme() -> String {
+    THEME.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// What the player asks the phone app to do, once.
@@ -123,6 +134,7 @@ pub struct Engine {
     frame: Arc<Mutex<Frame>>,
     now: Arc<Mutex<NowPlaying>>,
     quit: Arc<Mutex<Option<String>>>,
+    skin: Arc<Mutex<Skin>>,
 }
 
 impl Engine {
@@ -132,11 +144,12 @@ impl Engine {
         let frame = Arc::new(Mutex::new(Frame::default()));
         let now = Arc::new(Mutex::new(NowPlaying::default()));
         let quit = Arc::new(Mutex::new(None));
-        let (f, n, q) = (frame.clone(), now.clone(), quit.clone());
+        let skin = Arc::new(Mutex::new(Skin::default()));
+        let (f, n, q, s) = (frame.clone(), now.clone(), quit.clone(), skin.clone());
         std::thread::Builder::new()
             .name("player".into())
             .spawn(move || {
-                let reason = match run(cols.max(1), rows.max(1), rx, &f, &n) {
+                let reason = match run(cols.max(1), rows.max(1), rx, &f, &n, &s) {
                     Ok(()) => "quit".to_owned(),
                     Err(e) => e,
                 };
@@ -148,7 +161,26 @@ impl Engine {
             frame,
             now,
             quit,
+            skin,
         }
+    }
+
+    /// A command of the themed screens.
+    pub fn command(&self, json: String) {
+        let _ = self.tx.send(Input::Command(json));
+    }
+
+    /// What changed on the themed screens after revision `after`, as JSON.
+    pub fn skin_since(&self, after: u64) -> Option<String> {
+        self.skin.lock().ok()?.since(after)
+    }
+
+    /// The sound of this moment for the visualizers.
+    pub fn skin_sound(&self) -> Vec<u8> {
+        self.skin
+            .lock()
+            .map(|skin| skin.sound.clone())
+            .unwrap_or_default()
     }
 
     pub fn resize(&self, cols: u16, rows: u16) {
@@ -270,6 +302,7 @@ fn run(
     rx: Receiver<Input>,
     frame: &Mutex<Frame>,
     now: &Mutex<NowPlaying>,
+    skin: &Mutex<Skin>,
 ) -> Result<(), String> {
     let mut app = App::new(Vec::new())?;
     app.mobile = true;
@@ -280,6 +313,7 @@ fn run(
     let mut last_save = Instant::now();
     let mut seq = 0u64;
     let mut out = Frame::default();
+    let mut exporter = Exporter::default();
 
     loop {
         let start = Instant::now();
@@ -300,6 +334,10 @@ fn run(
                 Ok(Input::Playing(playing)) => app.set_playing(playing),
                 Ok(Input::Duck(gain)) => app.duck(gain),
                 Ok(Input::Update(status)) => app.update_status = status,
+                Ok(Input::Command(json)) => {
+                    crate::skin::command(&mut app, &json);
+                    exporter.hurry();
+                }
                 Err(_) => break,
             }
         }
@@ -314,17 +352,29 @@ fn run(
         }
 
         app.tick(dt);
-        let Ok(_) = terminal.draw(|f| ui::draw(f, &mut app));
-
-        seq += 1;
-        export(terminal.backend().buffer(), seq, &mut out);
-        out.images = app.graphics.native_images();
-        out.keyboard = app.wants_keyboard();
+        let themed = app.config.theme != TERMINAL;
+        if themed {
+            exporter.export(&mut app, skin);
+        } else {
+            let Ok(_) = terminal.draw(|f| ui::draw(f, &mut app));
+            seq += 1;
+            export(terminal.backend().buffer(), seq, &mut out);
+            out.images = app.graphics.native_images();
+            out.keyboard = app.wants_keyboard();
+        }
+        {
+            let mut theme = THEME.lock().unwrap_or_else(|e| e.into_inner());
+            if *theme != app.config.theme {
+                theme.clone_from(&app.config.theme);
+            }
+        }
         AUTO_UPDATE.store(i32::from(app.config.auto_update), Ordering::Relaxed);
         if let Some(request) = app.platform_request.take() {
             *REQUEST.lock().unwrap_or_else(|e| e.into_inner()) = Some(request);
         }
-        std::mem::swap(&mut *frame.lock().unwrap(), &mut out);
+        if !themed {
+            std::mem::swap(&mut *frame.lock().unwrap(), &mut out);
+        }
 
         let playing = NowPlaying {
             title: app
@@ -363,6 +413,10 @@ fn run(
                 Input::Playing(playing) => app.set_playing(playing),
                 Input::Duck(gain) => app.duck(gain),
                 Input::Update(status) => app.update_status = status,
+                Input::Command(json) => {
+                    crate::skin::command(&mut app, &json);
+                    exporter.hurry();
+                }
             }
         }
     }

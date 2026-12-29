@@ -5,4 +5,5 @@ pub mod app;
 pub mod config;
 pub mod core;
 pub mod mobile;
+pub mod skin;
 pub mod ui;

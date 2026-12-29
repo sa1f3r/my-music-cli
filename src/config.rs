@@ -45,6 +45,12 @@ pub struct AppConfig {
     pub stream_view: StreamView,
     /// Phone: fetch and install new releases from GitHub by itself.
     pub auto_update: bool,
+    /// Phone: which screens are shown ("terminal", "deck", "pixel", "turntable", "console").
+    pub theme: String,
+    /// Colours of the themed screens ("classic", "dark", "soft", "evening").
+    pub palette: String,
+    /// Quiet button sounds of the themed screens.
+    pub ui_sounds: bool,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_json::Value>,
 }
@@ -95,6 +101,9 @@ impl Default for AppConfig {
             download_mp3: cfg!(target_os = "android"),
             stream_view: StreamView::Covers,
             auto_update: true,
+            theme: "turntable".into(),
+            palette: "classic".into(),
+            ui_sounds: true,
             extra: BTreeMap::new(),
         }
     }
@@ -240,6 +249,9 @@ fn merge_config_changes(saved: &mut AppConfig, previous: &AppConfig, current: &A
         download_mp3,
         stream_view,
         auto_update,
+        theme,
+        palette,
+        ui_sounds,
         ytm_save_session,
     );
     let current_output = (&current.audio_device, current.output_mode);

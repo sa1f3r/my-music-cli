@@ -491,6 +491,42 @@ fn load_cover_for_source(track_id: TrackId, source: &TrackSource) -> CoverTextur
     CoverTexture::procedural(track_id)
 }
 
+/// The track's own cover as a small file (JPEG, square), or a drawn one (PNG) without it.
+pub fn cover_file(track_id: TrackId, source: &TrackSource, side: u32) -> Vec<u8> {
+    let image = match source {
+        TrackSource::Local(path) => {
+            load_embedded_picture(path).or_else(|| load_folder_picture(path))
+        }
+        TrackSource::HttpVod { cover_url, .. } => cover_url.as_deref().and_then(load_http_picture),
+        TrackSource::LiveStream { .. } => None,
+    };
+    let mut out = std::io::Cursor::new(Vec::new());
+    if let Some(image) = image {
+        let (w, h) = image.dimensions();
+        let square = w.min(h).max(1);
+        let image = image.crop_imm((w - square) / 2, (h - square) / 2, square, square);
+        let image = if square > side {
+            image.resize_exact(side, side, FilterType::Triangle)
+        } else {
+            image
+        };
+        let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 86);
+        if image.to_rgb8().write_with_encoder(encoder).is_ok() {
+            return out.into_inner();
+        }
+        out = std::io::Cursor::new(Vec::new());
+    }
+    let side = side.min(TEX_SIZE);
+    let texture = CoverTexture::procedural(track_id);
+    let drawn = image::RgbImage::from_fn(side, side, |x, y| {
+        let at = |v: u32| (v as f32 + 0.5) / side as f32;
+        let rgb = linear_to_rgb(texture.sample_uv(at(x), at(y)));
+        image::Rgb([rgb.r, rgb.g, rgb.b])
+    });
+    let _ = drawn.write_to(&mut out, image::ImageFormat::Png);
+    out.into_inner()
+}
+
 fn load_http_picture(url: &str) -> Option<DynamicImage> {
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(6)))

@@ -78,6 +78,13 @@ impl QueueState {
         self.position
     }
 
+    /// Number of the current entry and how many there are, for "3 из 12".
+    pub fn place(&self) -> Option<(usize, usize)> {
+        let entry = self.current()?;
+        (!matches!(entry.source, QueueSource::Radio(_)) && !self.is_mix)
+            .then(|| (self.position.unwrap_or(0) + 1, self.entries.len()))
+    }
+
     pub fn remaining(&self) -> usize {
         self.position.map_or(0, |pos| self.entries.len() - pos - 1)
     }

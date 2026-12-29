@@ -51,8 +51,19 @@ object Native {
     /** The auto-update setting: -1 not known yet, 0 off, 1 on. */
     external fun autoUpdate(): Int
 
-    /** What the player asks the app to do ("sign-in", "update", "update-auto"), once, or null. */
+    /** What the player asks the app to do ("sign-in", "update", "update-auto", "theme"), once, or null. */
     external fun request(): String?
+
+    /** The chosen look: "terminal", a themed screen, or "" until the settings are read. */
+    external fun theme(): String
+
+    /** Themed screens (src/skin.rs): a command, what changed after a revision, the sound right now. */
+    external fun skinCommand(json: String)
+    external fun skinSince(after: Long): String?
+    external fun skinSound(): String
+
+    /** Cover of a track, JPEG or PNG. Reads files: not for the UI thread. */
+    external fun cover(id: String, side: Int): ByteArray?
 
     external fun nowPlaying(): String?
     external fun save()

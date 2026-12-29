@@ -540,8 +540,8 @@ impl App {
         }
     }
 
-    fn ytm_load_more(&mut self, shelf: usize) {
-        if self.ytm.pending_shelf.is_some() {
+    pub(crate) fn ytm_load_more(&mut self, shelf: usize) {
+        if self.ytm.pending_shelf.is_some() || shelf >= self.ytm.current.page.shelves.len() {
             return;
         }
         let Some(token) = self.ytm.current.page.shelves[shelf].continuation.clone() else {

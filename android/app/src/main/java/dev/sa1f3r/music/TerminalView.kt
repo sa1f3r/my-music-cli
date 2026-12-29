@@ -82,8 +82,6 @@ class TerminalView(context: Context) : View(context) {
 
     private var keyboard = false
 
-    var onFinished: (() -> Unit)? = null
-
     /** The player wants the on-screen keyboard (a text field got focus) or no longer does. */
     var onKeyboard: ((Boolean) -> Unit)? = null
 
@@ -144,10 +142,6 @@ class TerminalView(context: Context) : View(context) {
     }
 
     private fun poll() {
-        if (Native.finished() != null) {
-            onFinished?.invoke()
-            return
-        }
         val size = Native.frameSize()
         if (size == 0) return
         val c = size ushr 16
@@ -165,11 +159,6 @@ class TerminalView(context: Context) : View(context) {
         if (s >= 0) {
             seq = s
             loadImages()
-            when (Native.request()) {
-                "sign-in" -> context.startActivity(android.content.Intent(context, LoginActivity::class.java))
-                "update" -> Updater.tapped(context)
-                "update-auto" -> Updater.check(context, manual = false)
-            }
             val wants = Native.keyboard()
             if (wants != keyboard) {
                 keyboard = wants

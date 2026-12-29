@@ -1195,6 +1195,24 @@ impl App {
         self.persist_config();
     }
 
+    pub fn set_theme(&mut self, theme: &str) {
+        self.config.theme = theme.to_owned();
+        self.platform_request = Some("theme");
+        self.show_settings = false;
+        self.hitboxes.invalidate();
+        self.persist_config();
+    }
+
+    pub fn set_palette(&mut self, palette: &str) {
+        self.config.palette = palette.to_owned();
+        self.persist_config();
+    }
+
+    pub fn toggle_ui_sounds(&mut self) {
+        self.config.ui_sounds = !self.config.ui_sounds;
+        self.persist_config();
+    }
+
     pub fn install_yt_dlp(&mut self) {
         if self.ytm.helper_installing || self.ytm.capabilities.helper {
             return;

@@ -3,24 +3,39 @@ package dev.sa1f3r.music
 import android.Manifest
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorFilter
+import android.graphics.Paint
+import android.graphics.PixelFormat
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
-import android.view.WindowInsets
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 
 class MainActivity : Activity() {
+    /** The whole screen; one of [terminal] and [skin] is inside, by the chosen theme. */
+    private var root: LinearLayout? = null
     private var terminal: TerminalView? = null
+    private var skin: SkinView? = null
+    private val clock = Handler(Looper.getMainLooper())
     private val font: Typeface by lazy { Fonts.regular(this) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -35,19 +50,30 @@ class MainActivity : Activity() {
             showStorageRequest()
             return
         }
-        if (terminal == null) startPlayer()
+        if (root == null) startPlayer()
+        skin?.onResume()
+        clock.removeCallbacks(watch)
+        watch.run()
         Updater.onResume(this)
     }
 
     override fun onStop() {
         super.onStop()
+        clock.removeCallbacks(watch)
+        skin?.onPause()
         Updater.onStop(this)
     }
 
     override fun onPause() {
         super.onPause()
         Updater.onPause()
-        if (terminal != null) Native.save()
+        if (root != null) Native.save()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        skin?.close()
+        skin = null
     }
 
     private fun hasStorage(): Boolean =
@@ -108,30 +134,112 @@ class MainActivity : Activity() {
         }
         startForegroundService(Intent(this, PlayerService::class.java))
 
-        val term = TerminalView(this).apply {
-            onFinished = {
-                stopService(Intent(this@MainActivity, PlayerService::class.java))
-                finishAndRemoveTask()
-            }
-        }
-        terminal = term
-        val root = LinearLayout(this).apply {
+        if (!Native.running()) Native.start(80, 40)
+        val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(BG)
-            fitsSystemWindows = false
-            setOnApplyWindowInsetsListener { v, insets ->
-                val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.ime() or WindowInsets.Type.displayCutout())
-                v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
-                insets
-            }
         }
+        ViewCompat.setOnApplyWindowInsetsListener(box) { v, insets ->
+            val types = WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime() or WindowInsetsCompat.Type.displayCutout()
+            val bars = insets.getInsets(types)
+            v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            insets
+        }
+        root = box
+        setContentView(box)
+    }
+
+    /** Looks after the player: the chosen theme, requests to the phone, the end. */
+    private val watch = object : Runnable {
+        override fun run() {
+            if (Native.finished() != null) {
+                stopService(Intent(this@MainActivity, PlayerService::class.java))
+                finishAndRemoveTask()
+                return
+            }
+            when (Native.request()) {
+                "sign-in" -> startActivity(Intent(this@MainActivity, LoginActivity::class.java))
+                "update" -> Updater.tapped(this@MainActivity)
+                "update-auto" -> Updater.check(this@MainActivity, manual = false)
+            }
+            when (Native.theme()) {
+                "" -> {}
+                "terminal" -> if (terminal == null) showTerminal()
+                else -> if (skin == null) showSkin()
+            }
+            clock.postDelayed(this, 150)
+        }
+    }
+
+    private fun showTerminal() {
+        val root = root ?: return
+        root.removeAllViews()
+        skin?.close()
+        skin = null
+        paintBars(BG, BG)
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        val term = TerminalView(this)
+        terminal = term
         root.addView(term, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         // Arrows, Esc and Enter for typing in the player's fields; hidden while not typing.
         val keys = extraKeys(term).apply { visibility = View.GONE }
         root.addView(keys)
         term.onKeyboard = { typing -> keys.visibility = if (typing) View.VISIBLE else View.GONE }
-        setContentView(root)
         term.requestFocus()
+    }
+
+    private fun showSkin() {
+        val root = root ?: return
+        val view = SkinView.create(this, ::paintBars)
+        if (view == null) {
+            Toast.makeText(this, "Для новых тем обнови «Android System WebView» в Google Play", Toast.LENGTH_LONG).show()
+            Native.skinCommand("""{"do":"theme","value":"terminal"}""")
+            return
+        }
+        root.removeAllViews()
+        terminal = null
+        skin = view
+        view.onGone = {
+            root.removeView(view)
+            view.close()
+            if (skin === view) skin = null
+        }
+        // Phones stay upright: the themes are drawn for a tall screen. Tablets turn freely.
+        if (resources.configuration.smallestScreenWidthDp < 600) {
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        }
+        root.addView(view, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        view.open()
+        view.requestFocus()
+    }
+
+    /** The space under the system bars continues the screen. */
+    @Suppress("DEPRECATION") // Ignored since Android 15, where the root view shows through.
+    private fun paintBars(top: Int, bottom: Int) {
+        val root = root ?: return
+        // The page covers the middle, so two halves are enough.
+        root.background = object : Drawable() {
+            private val paint = Paint()
+
+            override fun draw(canvas: Canvas) {
+                val b = bounds
+                canvas.drawRect(b.left.toFloat(), b.top.toFloat(), b.right.toFloat(), b.exactCenterY(), paint.apply { color = top })
+                canvas.drawRect(b.left.toFloat(), b.exactCenterY(), b.right.toFloat(), b.bottom.toFloat(), paint.apply { color = bottom })
+            }
+
+            override fun setAlpha(alpha: Int) {}
+
+            override fun setColorFilter(filter: ColorFilter?) {}
+
+            @Deprecated("Deprecated in Java")
+            override fun getOpacity() = PixelFormat.OPAQUE
+        }
+        window.statusBarColor = top
+        window.navigationBarColor = bottom
+        WindowCompat.getInsetsController(window, root).apply {
+            isAppearanceLightStatusBars = Color.luminance(top) > 0.3f
+            isAppearanceLightNavigationBars = Color.luminance(bottom) > 0.3f
+        }
     }
 
     /** Keys the player uses that a phone keyboard lacks (like the Termux extra keys row). */
@@ -172,18 +280,24 @@ class MainActivity : Activity() {
         setTextColor(color)
     }
 
-    @Deprecated("Deprecated in Java")
-    override fun onBackPressed() {
-        // Back is Esc, as on the PC: closes overlays and returns to the list view.
-        if (terminal != null) Native.key("esc", 0) else super.onBackPressed()
+    /** Back closes what is open. In the terminal it is Esc, as on the PC. */
+    private fun back() {
+        val page = skin
+        when {
+            page != null -> page.back { moveTaskToBack(true) }
+            terminal != null -> Native.key("esc", 0)
+            else -> finish()
+        }
     }
 
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() = back()
+
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (event.keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP && terminal != null) {
-            Native.key("esc", 0)
+        if (event.keyCode == KeyEvent.KEYCODE_BACK && root != null) {
+            if (event.action == KeyEvent.ACTION_UP) back()
             return true
         }
-        if (event.keyCode == KeyEvent.KEYCODE_BACK && terminal != null) return true
         return super.dispatchKeyEvent(event)
     }
 

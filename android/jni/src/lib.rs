@@ -8,7 +8,9 @@ use jni_sys::{
 };
 use std::ffi::c_void;
 use std::sync::Mutex;
-use term_player::mobile::{Engine, Frame, Touch, auto_update, key_code, set_yt_dlp, take_request};
+use term_player::mobile::{
+    Engine, Frame, Touch, auto_update, key_code, set_yt_dlp, take_request, theme,
+};
 
 static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
 static FRAME: Mutex<Option<Frame>> = Mutex::new(None);
@@ -445,6 +447,81 @@ pub unsafe extern "system" fn Java_dev_sa1f3r_music_Native_updateStatus(
 ) {
     let status = unsafe { read_string(env, status) };
     with_engine(|e| e.update_status(status));
+}
+
+/// The chosen look ("terminal", "deck", …), empty until the player has read its settings.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_dev_sa1f3r_music_Native_theme(
+    env: *mut JNIEnv,
+    _class: jclass,
+) -> jstring {
+    unsafe { new_string(env, &theme()) }
+}
+
+/// A command of the themed screens, as JSON (src/skin.rs).
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_dev_sa1f3r_music_Native_skinCommand(
+    env: *mut JNIEnv,
+    _class: jclass,
+    json: jstring,
+) {
+    let json = unsafe { read_string(env, json) };
+    with_engine(|e| e.command(json));
+}
+
+/// The parts of the themed screens that changed after revision `after`, as JSON, or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_dev_sa1f3r_music_Native_skinSince(
+    env: *mut JNIEnv,
+    _class: jclass,
+    after: jlong,
+) -> jstring {
+    let mut text = None;
+    with_engine(|e| text = e.skin_since(after.max(0) as u64));
+    match text {
+        Some(text) => unsafe { new_string(env, &text) },
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// Spectrum, waveform and stereo samples of this moment, one byte per character.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_dev_sa1f3r_music_Native_skinSound(
+    env: *mut JNIEnv,
+    _class: jclass,
+) -> jstring {
+    let mut text = String::new();
+    with_engine(|e| text = e.skin_sound().into_iter().map(char::from).collect());
+    unsafe { new_string(env, &text) }
+}
+
+/// Cover of a listed track (id as text), JPEG or PNG, or null. Reads files: not for the UI thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_dev_sa1f3r_music_Native_cover(
+    env: *mut JNIEnv,
+    _class: jclass,
+    id: jstring,
+    side: jint,
+) -> jbyteArray {
+    let id = unsafe { read_string(env, id) };
+    let bytes =
+        std::panic::catch_unwind(|| term_player::skin::cover(id.parse().ok()?, side.max(0) as u32));
+    let Ok(Some(bytes)) = bytes else {
+        return std::ptr::null_mut();
+    };
+    unsafe {
+        let array = ((**env).NewByteArray.unwrap())(env, bytes.len() as jsize);
+        if !array.is_null() {
+            ((**env).SetByteArrayRegion.unwrap())(
+                env,
+                array,
+                0,
+                bytes.len() as jsize,
+                bytes.as_ptr().cast(),
+            );
+        }
+        array
+    }
 }
 
 /// The auto-update setting: -1 not known yet, 0 off, 1 on.

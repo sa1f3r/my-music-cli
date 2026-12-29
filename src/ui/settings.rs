@@ -27,6 +27,7 @@ pub enum SettingsAction {
     Icons,
     AutoUpdate,
     CheckUpdate,
+    Themes,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,7 +187,15 @@ impl SettingsState {
 }
 
 fn rows(app: &App) -> Vec<Row> {
-    let mut rows = vec![Row::section("Библиотека")];
+    let mut rows = Vec::new();
+    if app.mobile {
+        rows.push(Row::section("Оформление"));
+        rows.push(Row::action(
+            SettingsAction::Themes,
+            "Новое оформление · дека, пиксель, вертушка, консоль",
+        ));
+    }
+    rows.push(Row::section("Библиотека"));
     if app.roots.is_empty() {
         rows.push(Row::info("roots", "Папка не выбрана"));
     }
@@ -547,6 +556,7 @@ pub fn activate(app: &mut App, action: SettingsAction) {
         SettingsAction::GlyphMode => app.cycle_glyph_palette(),
         SettingsAction::Icons => app.toggle_icon_set(),
         SettingsAction::AutoUpdate => app.toggle_auto_update(),
+        SettingsAction::Themes => app.set_theme("turntable"),
         SettingsAction::CheckUpdate => app.platform_request = Some("update"),
     }
 }

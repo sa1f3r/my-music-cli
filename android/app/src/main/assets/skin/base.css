@@ -1,0 +1,43 @@
+/* Shared by all themes. */
+html,body,#screen{height:100%;margin:0;overflow:hidden;background:var(--bar,#0c0c0c);-webkit-text-size-adjust:100%;touch-action:manipulation;user-select:none;-webkit-user-select:none;-webkit-tap-highlight-color:transparent}
+*{box-sizing:border-box;scrollbar-width:none}
+::-webkit-scrollbar{display:none}
+button,input{font:inherit;color:inherit}
+button{cursor:pointer;margin:0;padding:0;border:0;background:none;text-align:inherit}
+input[type=search]{-webkit-appearance:none;appearance:none;user-select:text;-webkit-user-select:text}
+input[type=search]::-webkit-search-cancel-button{display:none}
+a{color:inherit;text-decoration:none}
+h1,h2,p{margin:0;font-size:inherit;font-weight:inherit}
+.app{width:100%;max-width:560px;height:100%;margin:0 auto;overflow:hidden;display:flex;flex-direction:column;position:relative}
+.rg{position:relative;height:44px;flex:1;min-width:0}
+.rg i,.rg b{position:absolute;display:block;pointer-events:none}
+.rg input{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;touch-action:pan-y}
+button:focus-visible,a:focus-visible,.rg:focus-within{outline:2px solid currentColor;outline-offset:2px}
+.el{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cv{display:block;object-fit:cover;background:#0003}
+.fill{flex:1;min-height:0}
+main{overflow:auto;overscroll-behavior:contain}
+/* lyrics: sung words, then the rest */
+.w{color:var(--k2)}.w[data-on=true]{color:var(--k1)}
+.ly{display:block;width:100%;text-align:left;min-height:44px}
+.ly>*{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dim{opacity:.72}
+#screen .lines{display:block;flex:1;min-height:0;overflow:auto;overscroll-behavior:contain}
+#screen .lines button{display:block;width:100%;height:auto;min-height:44px;padding:7px 0;opacity:.72;white-space:normal}
+#screen .lines [aria-current=true]{opacity:1}
+#screen .bar h2{color:inherit}
+#screen .bar button{min-width:44px;min-height:44px;display:grid;place-items:center}
+h1.el{margin-right:10px}
+[data-items]{align-items:start}
+[data-items]>*{min-width:0}
+.w{white-space:pre-wrap}
+[data-items]>.tr,[data-items]>.case{align-self:stretch}
+.chips{display:flex;gap:8px;overflow-x:auto;flex:none}
+.chips>*{flex:none}
+.toast{position:absolute;left:16px;right:16px;bottom:104px;z-index:9;padding:11px 14px;border-radius:8px;background:#14181bee;color:#fff;font:500 15px/1.3 "Roboto Condensed",sans-serif;text-align:center;pointer-events:none}
+@keyframes vz{50%{transform:scaleY(.25)}}
+@keyframes spin{to{transform:rotate(360deg)}}
+/* The small disc in a list: smooth enough at this size, and the screen is not redrawn 120 times a second. */
+#screen .spn{animation-timing-function:steps(160)}
+[data-on=false] *{animation-play-state:paused!important}
+@media (prefers-reduced-motion:reduce){*{animation:none!important}}

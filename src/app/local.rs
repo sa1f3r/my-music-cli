@@ -90,6 +90,27 @@ impl LocalRow {
     }
 }
 
+/// A row of the themed screens.
+pub(crate) struct SkinRow {
+    pub kind: &'static str,
+    pub cover: Option<TrackId>,
+    pub title: String,
+    pub subtitle: String,
+    pub duration_ms: Option<u64>,
+    /// Position in `local_rows`.
+    pub index: usize,
+}
+
+/// "1 трек", "3 трека", "12 треков".
+fn counted(n: usize) -> String {
+    let word = match (n % 10, n % 100) {
+        (1, tail) if tail != 11 => "трек",
+        (2..=4, tail) if !(12..=14).contains(&tail) => "трека",
+        _ => "треков",
+    };
+    format!("{n} {word}")
+}
+
 fn matches_folded(text: &str, term: &str) -> bool {
     text.contains(term) || (text.contains(' ') && text.replace(' ', "").contains(term))
 }
@@ -126,12 +147,18 @@ pub struct LocalState {
     external_tracks: HashMap<TrackId, TrackMeta>,
     scan_ids: HashSet<TrackId>,
     generation: u64,
+    /// Changes whenever the listed rows are rebuilt.
+    revision: u64,
     pub(super) cache_path: Option<PathBuf>,
 }
 
 impl LocalState {
     pub fn location(&self) -> Option<&LocalLocation> {
         self.navigation.last().map(|frame| &frame.location)
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn depth(&self) -> usize {
@@ -428,6 +455,7 @@ impl App {
                 }
             });
         }
+        self.local.revision += 1;
         self.visible_ids = rows.iter().filter_map(|row| row.track).collect();
         self.selected_idx = selection
             .and_then(|key| rows.iter().position(|row| row.key == key))
@@ -550,6 +578,119 @@ impl App {
                 }
             }
         }
+    }
+
+    /// "Play all" of the themed screens: the open folder with its subfolders, or the listed tracks.
+    pub fn play_all_rows(&mut self) {
+        if matches!(self.local.location(), Some(LocalLocation::Folder(_))) {
+            self.play_local_folder();
+        } else if let Some(first) = self.local_rows.iter().position(|row| row.track.is_some()) {
+            self.selected_idx = first;
+            self.play_selected();
+        }
+    }
+
+    /// The listed rows for the themed screens, without the ".." row.
+    pub(crate) fn skin_rows(&self) -> Vec<SkinRow> {
+        let index = &self.local.index;
+        let artist_here = match self.local.location() {
+            Some(LocalLocation::Artist(key)) => index.artists.get(key),
+            _ => None,
+        };
+        let playable = |id: &TrackId| self.local_track(*id).is_some();
+        self.local_rows
+            .iter()
+            .enumerate()
+            .filter_map(|(position, row)| {
+                let mut out = SkinRow {
+                    kind: "track",
+                    cover: row.track,
+                    title: row.label.clone(),
+                    subtitle: String::new(),
+                    duration_ms: None,
+                    index: position,
+                };
+                match &row.key {
+                    LocalRowKey::Back => return None,
+                    LocalRowKey::Track(_) | LocalRowKey::Entry(_) => {
+                        if let Some(track) = row.track.and_then(|id| self.local_track(id)) {
+                            out.title = track.title.clone();
+                            out.subtitle = [track.artist.as_str(), track.album.as_str()]
+                                .into_iter()
+                                .filter(|part| !part.is_empty())
+                                .collect::<Vec<_>>()
+                                .join(" · ");
+                            out.duration_ms = track.duration_ms;
+                        } else {
+                            out.kind = "missing";
+                            out.subtitle = match row.status {
+                                Some(EntryStatus::Unsupported) => "формат не поддерживается",
+                                _ => "нет файла",
+                            }
+                            .into();
+                        }
+                    }
+                    LocalRowKey::Open(LocalLocation::Album(key)) => {
+                        let album = index.albums.get(key)?;
+                        let tracks = artist_here
+                            .and_then(|artist| artist.albums.get(key))
+                            .unwrap_or(&album.tracks);
+                        out.kind = "album";
+                        out.title = album.title.clone();
+                        out.subtitle = if album.artist.is_empty() {
+                            counted(tracks.len())
+                        } else {
+                            format!("{} · {}", album.artist, counted(tracks.len()))
+                        };
+                        out.cover = tracks.iter().copied().find(playable);
+                    }
+                    LocalRowKey::Open(LocalLocation::Artist(key)) => {
+                        let artist = index.artists.get(key)?;
+                        let tracks = || artist.albums.values().flatten().chain(&artist.loose);
+                        out.kind = "artist";
+                        out.title = artist.name.clone();
+                        out.subtitle = counted(tracks().count());
+                        out.cover = tracks().copied().find(playable);
+                    }
+                    LocalRowKey::Open(LocalLocation::Folder(path)) => {
+                        out.kind = "folder";
+                        if let Some(folder) = index.folders.get(path) {
+                            out.cover = folder.tracks.iter().copied().find(playable);
+                        }
+                        out.subtitle = "папка".into();
+                    }
+                    LocalRowKey::Open(LocalLocation::Imported(_)) => {
+                        out.kind = "playlist";
+                        out.subtitle = "плейлист".into();
+                    }
+                }
+                Some(out)
+            })
+            .collect()
+    }
+
+    /// The open album, artist or folder for its page's header.
+    pub(crate) fn skin_place(&self) -> Option<serde_json::Value> {
+        let index = &self.local.index;
+        let (kind, subtitle) = match self.local.location()? {
+            LocalLocation::Album(key) => ("album", index.albums.get(key)?.artist.clone()),
+            LocalLocation::Artist(_) => ("artist", String::new()),
+            LocalLocation::Folder(_) => ("folder", String::new()),
+            LocalLocation::Imported(_) => ("playlist", String::new()),
+        };
+        let tracks: Vec<_> = self
+            .visible_ids
+            .iter()
+            .filter_map(|id| self.local_track(*id))
+            .collect();
+        Some(serde_json::json!({
+            "kind": kind,
+            "title": self.local_breadcrumbs().pop(),
+            "subtitle": subtitle,
+            "tracks": counted(tracks.len()),
+            "cover": tracks.first().map(|track| track.id.to_string()),
+            "duration": tracks.iter().filter_map(|track| track.duration_ms).sum::<u64>(),
+        }))
     }
 
     pub fn play_local_folder(&mut self) {
