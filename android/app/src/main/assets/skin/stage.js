@@ -220,6 +220,14 @@ class Stage {
     if (this.look.dots) for (let d = -R; d <= R; d += 12) { q.fillRect(d, 0, 3, 3); q.fillRect(0, d, 3, 3); }
     else { q.strokeRect(-R, -R, 2 * R, 2 * R); q.beginPath(); for (const [x, y] of [[1, 1], [1, -1], [0, 1], [1, 0]]) { q.moveTo(-x * R, -y * R); q.lineTo(x * R, y * R); } q.stroke(); }
     q.lineJoin = 'round';
+    if (this.mode.glyph === 1) {
+      // Lines this thick would fuse into a blot: every sample is a pixel of its own.
+      const xy = this.pairs[0], snap = (v, half) => Math.floor((half + v) / 3) * 3 - half;
+      q.globalAlpha = 1;
+      for (let i = 0; i < 1024; i += 2) q.fillRect(snap((xy[i + 1] - xy[i]) * .53 * R, w / 2), snap(-(xy[i] + xy[i + 1]) * .53 * R, h / 2), 3, 3);
+      q.restore();
+      return;
+    }
     for (const [lag, alpha, width] of [[2, .16, 1.5], [1, .32, 1.5], [0, .22, 5], [0, 1, 1.6]]) {
       const xy = this.pairs[lag];
       q.globalAlpha = alpha; q.lineWidth = width; q.beginPath();

@@ -450,6 +450,8 @@ const App = (() => {
 
   function start() {
     root.addEventListener('click', click);
+    // On pause nothing else would hand the picture over to the phone.
+    Motion.settled = render;
     window.addEventListener('resize', () => { moved = true; fit(); render(); });
     fit(); poll();
     // The player needs its clock and words ten times a second, lists only the seconds.
@@ -459,7 +461,7 @@ const App = (() => {
     };
     setTimeout(tick, 100);
     document.fonts.ready.then(() => { stage.caseOf = null; });
-    document.addEventListener('visibilitychange', () => { if (document.hidden) takeBack(); else { moved = true; wake(); } });
+    document.addEventListener('visibilitychange', () => { if (document.hidden) takeBack(); else { moved = true; wake(); render(); } });
     wake();
   }
   return { start, back, taken, redraw: () => { moved = true; }, S, V, stage, render };

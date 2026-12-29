@@ -64,7 +64,8 @@ class StagePainter {
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
     private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeJoin = Paint.Join.ROUND }
     private val picture = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
-    private val blocks = Paint()
+    /** Big pixels with hard edges. A new Paint smooths pictures by itself since Android 10. */
+    private val blocks = Paint().apply { isFilterBitmap = false; isAntiAlias = false }
     private val signs = Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD) }
     private val dots = Paint(Paint.FILTER_BITMAP_FLAG)
     private val path = Path()
@@ -232,16 +233,23 @@ class StagePainter {
             val odd = k % 2 == 1
             val t = if (wide) (if (odd) s * .86f else s * 1.38f) else side
             val o = if (wide) (if (odd) s * 1.38f else s * .86f) else side
-            val n = max(1, (t / (a * .045f)).roundToInt())
-            val u = t / n
+            var n = max(1, (t / (a * .045f)).roundToInt())
+            var u = t / n
+            if (glyph == 1) {
+                // Whole pixels, so that the bars and the gaps between them are even.
+                u = max(6f, (u / 3).roundToInt() * 3f)
+                n = max(1, (t / u).toInt())
+            }
+            val start = if (glyph == 1) floor(-n * u / 6) * 3 else -t / 2 + u * .15f
+            val thick = if (glyph == 1) u - 3 else u * .7f
             q.save()
             q.translate(cx, cy)
             q.rotate(k * 90f)
             for (i in 0 until n) {
                 val l = a * (.012f + .1f * band((if (odd) n - 1 - i else i) * 32 / n))
-                val x = -t / 2 + i * u + u * .15f
+                val x = start + i * u
                 val y = -o / 2 - a * .025f
-                q.drawRect(x, y - l, x + u * .7f, y, fill)
+                q.drawRect(x, y - (if (glyph == 1) max(3f, l) else l), x + thick, y, fill)
             }
             q.restore()
         }
@@ -266,7 +274,7 @@ class StagePainter {
     private fun bars(q: Canvas, w: Float, h: Float) {
         val n = look.bars
         val step = look.step
-        val dotted = look.dots
+        val dotted = look.dots || glyph == 1
         val u = if (dotted) floor(w / n / 3) * 3 else w / n
         val left = floor((w - n * u) / 6) * 3
         val base = if (dotted) floor(h / 3) * 3 else h
@@ -283,7 +291,13 @@ class StagePainter {
                 }
             } else {
                 val l = max(6f, tall)
-                q.drawRoundRect(i * u + 2, h - l, i * u + u - 2, h, 6f, 6f, ink(fill, look.line, 1f))
+                ink(fill, look.line, 1f)
+                if (glyph == 1) {
+                    val x = left + i * u
+                    q.drawRect(x, floor((base - l) / 3) * 3, x + u - 3, base, fill)
+                } else {
+                    q.drawRoundRect(i * u + 2, h - l, i * u + u - 2, h, 6f, 6f, fill)
+                }
             }
         }
     }
@@ -317,9 +331,11 @@ class StagePainter {
         } else {
             ink(fill, look.line, .22f)
             val cell = h / 4
-            for (y in 0..4) min(h - 1, y * cell).let { q.drawRect(0f, it, w, it + 1, fill) }
+            val thin = if (glyph == 1) 3f else 1f
+            fun snap(v: Float) = if (glyph == 1) floor(v / 3) * 3 else v
+            for (y in 0..4) snap(min(h - thin, y * cell)).let { q.drawRect(0f, it, w, it + thin, fill) }
             var x = w / 2 % cell
-            while (x < w) { q.drawRect(x, 0f, x + 1, h, fill); x += cell }
+            while (x < w) { snap(x).let { q.drawRect(it, 0f, it + thin, h, fill) }; x += cell }
         }
         for ((lag, alpha) in LINES) {
             path.rewind()
@@ -328,7 +344,7 @@ class StagePainter {
                 val y = h / 2 - (h / 2 - 3) * wave(i / 200f, lag)
                 if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
             }
-            stroke.strokeWidth = if (look.dots) 3.5f else 2.5f
+            stroke.strokeWidth = if (look.dots || glyph == 1) 3.5f else 2.5f
             q.drawPath(path, ink(stroke, look.line, alpha))
         }
     }
@@ -342,10 +358,26 @@ class StagePainter {
             var d = -r
             while (d <= r) { q.drawRect(d, 0f, d + 3, 3f, fill); q.drawRect(0f, d, 3f, d + 3, fill); d += 12 }
         } else {
-            stroke.strokeWidth = 1f
+            stroke.strokeWidth = if (glyph == 1) 3f else 1f
             ink(stroke, look.line, .35f)
-            q.drawRect(-r, -r, r, r, stroke)
-            for ((x, y) in AXES) q.drawLine(-x * r, -y * r, x * r, y * r, stroke)
+            // On big pixels the frame runs through their middles.
+            val e = if (glyph == 1) floor(r / 3) * 3 - 1.5f else r
+            q.drawRect(-e, -e, e, e, stroke)
+            for ((x, y) in AXES) q.drawLine(-x * e, -y * e, x * e, y * e, stroke)
+        }
+        if (glyph == 1) {
+            // Lines this thick would fuse into a blot: every sample is a pixel of its own.
+            for (lag in 2 downTo 0) {
+                val xy = pairs[lag]
+                ink(fill, look.line, if (lag == 0) 1f else .4f)
+                for (i in 0 until 1024 step 4) {
+                    val x = floor((w / 2 + (xy[i + 1] - xy[i]) * .53f * r) / 3) * 3 - w / 2
+                    val y = floor((h / 2 - (xy[i] + xy[i + 1]) * .53f * r) / 3) * 3 - h / 2
+                    q.drawRect(x, y, x + 3, y + 3, fill)
+                }
+            }
+            q.restore()
+            return
         }
         for ((lag, alpha, width) in KNOTS) {
             val xy = pairs[lag.toInt()]
@@ -402,11 +434,20 @@ class StagePainter {
         val rows = ceil(h / k).toInt()
         low.start(cols, rows)
         low.canvas.scale(1 / k, 1 / k)
+        // Big pixels are lit whole or not at all: soft edges would turn into mud.
+        fill.isAntiAlias = glyph != 1
+        stroke.isAntiAlias = glyph != 1
         paint(low.canvas)
+        fill.isAntiAlias = true
+        stroke.isAntiAlias = true
         low.read()
         val d = low.pixels
         if (glyph == 1) {
-            for (i in d.indices) d[i] = if (d[i] ushr 24 > 95) d[i] or (0xff shl 24) else 0
+            // Three steps: dark, faint (the grid, the afterglow) and lit.
+            for (i in d.indices) {
+                val a = d[i] ushr 24
+                d[i] = if (a < 40) 0 else (d[i] and 0xffffff) or ((if (a < 150) 0x5a else 0xff) shl 24)
+            }
             low.write()
             rect.set(0f, 0f, cols * k, rows * k)
             g.drawBitmap(low.bitmap, null, rect, blocks)

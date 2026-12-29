@@ -78,7 +78,7 @@ const Motion = (() => {
       if (off() || !document.startViewTransition) { draw(); return; }
       document.documentElement.dataset.go = how;
       const t = document.startViewTransition(draw), mine = Motion.busy = {};
-      t.finished.finally(() => { if (Motion.busy === mine) Motion.busy = null; }).catch(() => {});
+      t.finished.finally(() => { if (Motion.busy === mine) { Motion.busy = null; Motion.settled?.(); } }).catch(() => {});
       for (const p of [t.ready, t.finished, t.updateCallbackDone]) p.catch(() => {});
     },
 
@@ -90,5 +90,7 @@ const Motion = (() => {
     off: false,
     /** Set while one screen flows into another. */
     busy: null,
+    /** Called when the new screen has come to rest. */
+    settled: null,
   };
 })();
