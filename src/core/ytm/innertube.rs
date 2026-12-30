@@ -166,7 +166,23 @@ impl<'a> MusicApi<'a> {
                 .query("continuation", &token.0)
                 .query("ctoken", &token.0);
         }
-        decode(request.send_json(payload))
+        // The status stays an answer here: its page tells why.
+        let request = request.config().http_status_as_error(false).build();
+        let mut response = request.send_json(payload);
+        if let Ok(answer) = &mut response
+            && !answer.status().is_success()
+        {
+            let code = answer.status().as_u16();
+            if is_blocked(answer) {
+                #[cfg(target_os = "android")]
+                crate::app::android_log(&format!("YouTube запрос: {code}, адрес закрыт Google"));
+                return Err(ApiError::Blocked);
+            }
+            if code >= 400 {
+                response = Err(ureq::Error::StatusCode(code));
+            }
+        }
+        decode(response)
     }
 
     pub fn account(&self) -> Result<String, ApiError> {
@@ -248,6 +264,24 @@ impl<'a> MusicApi<'a> {
             Err(ApiError::Uncertain)
         }
     }
+}
+
+/// Google's "Sorry..." page, or the way to it: too many requests came from this address (often
+/// it is a VPN shared by many). An account or another section would not help.
+fn is_blocked(answer: &mut ureq::http::Response<ureq::Body>) -> bool {
+    let to_sorry = answer
+        .headers()
+        .get("location")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.contains("/sorry/"));
+    to_sorry
+        || matches!(answer.status().as_u16(), 403 | 429)
+            && answer
+                .body_mut()
+                .with_config()
+                .limit(64 * 1024)
+                .read_to_string()
+                .is_ok_and(|page| page.contains("<title>Sorry..."))
 }
 
 const PLAYER_VERSION: &str = "1.65.10";
@@ -419,6 +453,68 @@ mod tests {
             .unwrap();
         assert_eq!(results.shelves[0].items[0].title(), "Night Drive");
         assert_eq!(results.shelves[1].items[0].title(), "Night Album");
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_blocked_address_is_told_from_a_closed_section() {
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        let sorry = "<html><head><title>Sorry...</title></head><body>automated queries</body>";
+        let answers = [
+            ("403 Forbidden", "Content-Type: text/html\r\n", sorry),
+            (
+                "302 Found",
+                "Location: https://www.google.com/sorry/index\r\n",
+                "",
+            ),
+            (
+                "403 Forbidden",
+                "Content-Type: application/json\r\n",
+                r#"{"error":{"code":403}}"#,
+            ),
+        ];
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            for (status, header, body) in answers {
+                let mut reader = BufReader::new(listener.accept().unwrap().0);
+                let mut size = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if let Some(length) = line.to_lowercase().strip_prefix("content-length:") {
+                        size = length.trim().parse().unwrap();
+                    }
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                reader.read_exact(&mut vec![0; size]).unwrap();
+                write!(
+                    reader.get_mut(),
+                    "HTTP/1.1 {status}\r\n{header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let agent = agent();
+        let cancel = AtomicBool::new(false);
+        let music = MusicApi {
+            agent: &agent,
+            cookies: None,
+            cancelled: &cancel,
+            base: &base,
+        };
+        let search = || {
+            music
+                .page(&BrowseTarget::Search("everlong".into()), None)
+                .unwrap_err()
+        };
+        assert_eq!(search(), ApiError::Blocked.status());
+        assert_eq!(search(), ApiError::Blocked.status());
+        assert_eq!(search(), YtmShelfStatus::AccessDenied);
         worker.join().unwrap();
     }
 
@@ -607,5 +703,18 @@ mod network_tests {
             Some(audio) => println!("ok: {} {} ms", audio.ext, audio.duration_ms),
             None => panic!("{}", super::unplayable_reason(&root)),
         }
+    }
+
+    /// Run by hand: `cargo test --lib live_catalog_search -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs the network"]
+    fn live_catalog_search() {
+        use super::super::model::BrowseTarget;
+
+        let agent = super::agent();
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let page = super::MusicApi::new(&agent, None, &cancelled)
+            .page(&BrowseTarget::Search("Everlong".into()), None);
+        println!("{:?}", page.map(|page| page.shelves.len()));
     }
 }

@@ -8,6 +8,8 @@ use std::sync::{Condvar, Mutex};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ApiError {
     Denied,
+    /// Google takes no requests from this address for now, whoever asks.
+    Blocked,
     Uncertain,
     Invalid,
     Cancelled,
@@ -17,6 +19,11 @@ impl ApiError {
     pub fn status(self) -> YtmShelfStatus {
         match self {
             Self::Denied => YtmShelfStatus::AccessDenied,
+            Self::Blocked => YtmShelfStatus::Failed(
+                "Google временно не принимает запросы с твоего адреса (часто так бывает с VPN). \
+                 Смени сервер VPN или попробуй позже"
+                    .into(),
+            ),
             Self::Invalid => YtmShelfStatus::ChangedSchema,
             Self::Uncertain => YtmShelfStatus::Failed("Сервис YouTube не ответил".into()),
             Self::Cancelled => YtmShelfStatus::Failed("Сессия завершена".into()),
