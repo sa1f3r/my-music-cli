@@ -12,7 +12,7 @@ use crate::core::types::{
     CoverMode, GlyphPalette, RepeatMode, SourceTab, StreamView, TrackId, TrackSource,
     TransportState, VisualizerMode,
 };
-use crate::core::ytm::model::{BrowseTarget, YtmItem};
+use crate::core::ytm::model::{BrowseTarget, YtmItem, YtmShelfStatus};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -326,8 +326,15 @@ fn youtube(app: &App) -> Value {
         .as_deref()
         .or_else(|| page.status.message())
         .or((page.target.needs_account() && !signed_in).then_some("Нужен вход в YouTube"));
+    // Signing in is offered only where it helps, not next to every error.
+    let wants_sign_in = !signed_in
+        && match app.ytm.playback_error.as_deref() {
+            Some(error) => error.contains("без входа"),
+            None => page.target.needs_account() || page.status == YtmShelfStatus::AccessDenied,
+        };
     json!({
         "title": page.page.title,
+        "wantsSignIn": wants_sign_in,
         "section": section(&page.section),
         "root": !section(&page.target).is_empty(),
         "back": app.ytm.can_go_back(),
@@ -711,6 +718,19 @@ mod tests {
         command(&mut app, r#"{"do":"scOpen","value":99}"#);
         command(&mut app, r#"{"do":"search","value":"lofi"}"#);
         assert_eq!(app.sc.search.as_str(), "lofi");
+    }
+
+    #[test]
+    fn signing_in_is_offered_only_where_it_helps() {
+        let mut app = app();
+        assert_eq!(youtube(&app)["wantsSignIn"], false);
+        app.ytm.playback_error = Some("Связь пропала".into());
+        assert_eq!(youtube(&app)["wantsSignIn"], false);
+        let refusal = json!({"playabilityStatus": {
+            "status": "LOGIN_REQUIRED", "reason": "Sign in to confirm you're not a bot"
+        }});
+        app.ytm.playback_error = Some(crate::core::ytm::innertube::unplayable_reason(&refusal));
+        assert_eq!(youtube(&app)["wantsSignIn"], true);
     }
 
     #[test]

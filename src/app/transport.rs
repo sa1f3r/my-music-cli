@@ -5,14 +5,19 @@ use crate::core::queue::{
 use crate::core::stream::http_source::EXPIRED_URL;
 use crate::core::stream::youtube::{
     ResolveRequest, ResolveResponse, ResolvedSource, cached_resolved, invalidate_resolved,
+    resolves_cheaply,
 };
 use crate::core::types::*;
 use std::time::{Duration, Instant};
 
 const PREFETCH_TTL: Duration = Duration::from_secs(120);
-/// On a phone yt-dlp takes tens of seconds of CPU per track: the next one is prepared only
+/// On a phone yt-dlp takes many seconds of CPU per track: with it the next one is prepared
 /// this close to the end, so it never competes with the track the user just started.
 const PHONE_PREFETCH_LEAD_MS: u64 = 75_000;
+/// ...or once the current one has played this long: Next is then ready as well.
+const PHONE_PREFETCH_AFTER_MS: u64 = 8_000;
+/// A track that could not be prepared is not asked for again sooner than this.
+const PREFETCH_RETRY: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy)]
 struct OpenIntent {
@@ -26,6 +31,9 @@ pub(super) struct Transport {
     resolving: Option<(ResolveKey, OpenIntent)>,
     prefetch: Option<ResolveKey>,
     prefetched: Option<(ResolveKey, ResolvedSource, Instant)>,
+    prefetch_failed: Option<(QueueEntryId, Instant)>,
+    /// With one track on repeat: the one Next leads to, whose link was asked for as well.
+    after_repeat: Option<QueueEntryId>,
     primed: Option<QueueTransition>,
     /// The source of this track was asked for again at this moment.
     retried: Option<Instant>,
@@ -184,9 +192,7 @@ impl App {
         };
         let force_refresh = self.transport.retried.is_some();
         if !force_refresh {
-            if self.ytm.account.session.cookies().is_none()
-                && let Some(resolved) = cached_resolved(&item.id)
-            {
+            if let Some(resolved) = cached_resolved(&self.ytm.account.session, item) {
                 self.transport.resolving = None;
                 self.open_resolved(entry, resolved, intent);
                 return;
@@ -203,6 +209,7 @@ impl App {
                 key,
                 item: item.clone(),
                 force_refresh,
+                ahead: false,
             })
             .is_err()
         {
@@ -219,7 +226,9 @@ impl App {
         } = resolved;
         let soundcloud = crate::core::soundcloud::is_soundcloud(&item);
         let container = match &source {
-            TrackSource::HttpVod { .. } if soundcloud => "m4a".into(),
+            TrackSource::HttpVod { ext, .. } if ext == crate::core::soundcloud::HLS_EXT => {
+                "m4a".into()
+            }
             TrackSource::HttpVod { ext, .. } => ext.clone(),
             _ => String::new(),
         };
@@ -282,6 +291,9 @@ impl App {
             }
         } else if self.transport.prefetch == Some(key) {
             self.transport.prefetch = None;
+            if response.result.is_err() {
+                self.transport.prefetch_failed = Some((key.entry_id, Instant::now()));
+            }
             if self
                 .queue
                 .next(self.config.repeat, true)
@@ -306,26 +318,85 @@ impl App {
             .is_some_and(|entry| self.transport.active_open == Some((request_id, entry.id)))
     }
 
-    /// Phone: the current track is far from its end, so a YouTube prefetch waits.
-    fn phone_prefetch_waits(&self) -> bool {
+    /// Phone: preparing the next track would compete with the one that has just started.
+    fn phone_prefetch_waits(&self, next: &YtTrackItem) -> bool {
         cfg!(target_os = "android")
-            && !self.snapshot.duration_ms.is_some_and(|duration| {
-                duration.saturating_sub(self.snapshot.position_ms) <= PHONE_PREFETCH_LEAD_MS
+            && !resolves_cheaply(next)
+            && self.snapshot.position_ms < PHONE_PREFETCH_AFTER_MS
+            && self.snapshot.duration_ms.is_none_or(|duration| {
+                duration.saturating_sub(self.snapshot.position_ms) > PHONE_PREFETCH_LEAD_MS
             })
     }
 
+    fn prefetch_failed_lately(&self, entry: QueueEntryId) -> bool {
+        self.transport
+            .prefetch_failed
+            .is_some_and(|(id, at)| id == entry && at.elapsed() < PREFETCH_RETRY)
+    }
+
+    /// One track on repeat: what plays at its end is that track, but Next leads to another one.
+    /// Its link goes to the resolver's cache and its beginning is loaded, so that it starts at
+    /// once; the answer itself is of no use here.
+    fn prepare_next_behind_repeat(&mut self) {
+        if self.config.repeat != RepeatMode::One
+            || self.snapshot.state != TransportState::Playing
+            || self.transport.active_open.is_none()
+        {
+            return;
+        }
+        // The resolver drops waiting work for newer work, so the repeated track comes first.
+        if self.transport.prefetch.is_some()
+            || self.transport.prefetched.is_none()
+                && self.queue.current().is_some_and(|now| {
+                    matches!(now.source, QueueSource::Ytm(_)) && !self.prefetch_failed_lately(now.id)
+                })
+        {
+            return;
+        }
+        let Some(QueueEntry {
+            id,
+            source: QueueSource::Ytm(item),
+            ..
+        }) = self
+            .queue
+            .next(self.config.repeat, false)
+            .and_then(|pos| self.queue.entry(pos))
+            .filter(|entry| self.queue.current().is_some_and(|now| now.id != entry.id))
+            .cloned()
+        else {
+            return;
+        };
+        if self.transport.after_repeat == Some(id) || self.phone_prefetch_waits(&item) {
+            return;
+        }
+        let request = ResolveRequest {
+            session: self.ytm.account.session.clone(),
+            key: self.resolve_key(id),
+            force_refresh: false,
+            // SoundCloud keeps one opened stream, and the repeated track needs it.
+            ahead: !crate::core::soundcloud::is_soundcloud(&item),
+            item,
+        };
+        if self.prefetch_tx.try_send(request).is_ok() {
+            self.transport.after_repeat = Some(id);
+        }
+    }
+
     pub(super) fn refresh_prefetch_near_eof(&mut self) {
+        self.prepare_next_behind_repeat();
         if cfg!(target_os = "android")
             && self.transport.prefetch.is_none()
             && self.transport.prefetched.is_none()
             && self.transport.resolving.is_none()
             && self.snapshot.state == TransportState::Playing
-            && !self.phone_prefetch_waits()
             && self
                 .queue
                 .next(self.config.repeat, true)
                 .and_then(|pos| self.queue.entry(pos))
-                .is_some_and(|entry| matches!(entry.source, QueueSource::Ytm(_)))
+                .is_some_and(|entry| {
+                    matches!(&entry.source, QueueSource::Ytm(item) if !self.phone_prefetch_waits(item))
+                        && !self.prefetch_failed_lately(entry.id)
+                })
         {
             self.prime_next_track();
             return;
@@ -397,7 +468,7 @@ impl App {
         self.transport.prefetch = None;
         self.transport.prefetched = None;
         if let QueueSource::Ytm(item) = &entry.source {
-            invalidate_resolved(&item.id);
+            invalidate_resolved(&self.ytm.account.session, item);
         }
         // «Играть» after a failure goes on from here, not from the beginning.
         self.resume_point = Some((entry.id, position_ms));
@@ -464,7 +535,8 @@ impl App {
                                 && time.elapsed() < PREFETCH_TTL
                                 && resolved.url_is_fresh()
                         })
-                    || self.phone_prefetch_waits()
+                    || self.phone_prefetch_waits(&item)
+                    || self.prefetch_failed_lately(id)
                 {
                     return;
                 }
@@ -476,6 +548,7 @@ impl App {
                         key,
                         item,
                         force_refresh: false,
+                        ahead: true,
                     })
                     .is_ok()
                 {
@@ -840,6 +913,46 @@ mod tests {
         app.handle_resolve(resolved(repeated, "http://late.invalid"));
         assert!(audio.try_recv().is_err());
         assert_eq!(app.queue.position(), Some(1));
+    }
+
+    #[test]
+    fn next_leaves_a_repeated_track_and_the_mode_goes_on_with_the_new_one() {
+        let mut config = AppConfig::default();
+        config.repeat = RepeatMode::One;
+        let (mut app, audio, _) = App::for_test(config);
+        let (requested, prepared) = workers(&mut app);
+        let ids = ["SampleID001", "SampleID002"];
+        app.start_queue(ids.map(ytm).into(), 0, true, None, false);
+        for (id, other) in [(ids[0], ids[1]), (ids[1], ids[0]), (ids[0], ids[1])] {
+            let request = requested.try_recv().unwrap();
+            assert_eq!(request.item.id, id);
+            app.handle_resolve(resolved(request, "http://now.invalid"));
+            let (open, playing) = opened(&mut app, &audio);
+            app.snapshot.state = TransportState::Playing;
+            // The track itself for its next round, then the one behind Next, once.
+            let again = prepared.try_recv().unwrap();
+            assert_eq!(again.item.id, id);
+            app.refresh_prefetch_near_eof();
+            assert!(prepared.try_recv().is_err());
+            // A phone asks for the repeated track later: the other one must not get ahead of it.
+            let asked = app.transport.prefetch.take();
+            app.prepare_next_behind_repeat();
+            assert!(prepared.try_recv().is_err());
+            app.transport.prefetch = asked;
+            app.handle_resolve(resolved(again, "http://again.invalid"));
+            app.refresh_prefetch_near_eof();
+            assert_eq!(prepared.try_recv().unwrap().item.id, other);
+            app.refresh_prefetch_near_eof();
+            assert!(prepared.try_recv().is_err());
+
+            app.handle_end_event(open, playing);
+            let (_, repeated) = opened(&mut app, &audio);
+            assert_eq!(repeated, playing);
+            while prepared.try_recv().is_ok() {}
+            // From the last track Next goes on with the first one.
+            app.next_track();
+            assert_eq!(app.config.repeat, RepeatMode::One);
+        }
     }
 
     #[test]

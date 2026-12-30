@@ -2,7 +2,7 @@ use crate::config::{app_data_dir, atomic_write};
 use crate::core::queue::ResolveKey;
 use crate::core::soundcloud;
 use crate::core::stream::radio::search_radio_stations;
-use crate::core::stream::{lame, save};
+use crate::core::stream::{hls, http_source, lame, save};
 use crate::core::types::{RadioStation, TrackSource, YtTrackItem};
 use crate::core::ytm::{innertube, model::valid_video_id, session::Session};
 use crossbeam_channel::{Receiver, Sender, bounded};
@@ -11,7 +11,8 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::{LazyLock, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(windows)]
@@ -70,7 +71,7 @@ pub enum StreamResult {
 }
 
 /// How to run yt-dlp when it is not an executable of its own: on Android it is a Python
-/// zipapp run by the Python the app ships (youtubedl-android), with QuickJS for YouTube's
+/// zipapp (or the folder it is unpacked to) run by the Python the app ships (youtubedl-android), with QuickJS for YouTube's
 /// JavaScript challenges. Set by the Kotlin side once Python is unpacked.
 #[derive(Clone, Debug)]
 pub struct Launcher {
@@ -92,12 +93,12 @@ fn launcher() -> Option<Launcher> {
 
 /// yt-dlp is ready to run through the shipped Python.
 pub fn launcher_ready() -> bool {
-    launcher().is_some_and(|l| l.python.is_file() && l.script.is_file())
+    launcher().is_some_and(|l| l.python.is_file() && l.script.exists())
 }
 
 pub fn find_yt_dlp() -> Option<PathBuf> {
     if let Some(launcher) = launcher() {
-        return (launcher.python.is_file() && launcher.script.is_file()).then_some(launcher.script);
+        return (launcher.python.is_file() && launcher.script.exists()).then_some(launcher.script);
     }
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
@@ -180,6 +181,7 @@ fn run_yt_dlp_with_auth(
     bin: &PathBuf,
     args: &[&str],
     session: &Session,
+    cancelled: &AtomicBool,
 ) -> Result<std::process::Output, String> {
     if !session.active() {
         return Err("Сессия YouTube завершена".into());
@@ -212,15 +214,13 @@ fn run_yt_dlp_with_auth(
     }
     command.args(args);
     let output = if let Some(cookies) = cookies {
-        let result = run_authenticated(&mut command, session);
+        let result = run_stoppable(&mut command, session, cancelled);
         cookies
             .close()
             .map_err(|_| "Не удалось очистить временные cookies")?;
         result?
     } else {
-        command
-            .output()
-            .map_err(|_| "Не удалось запустить yt-dlp")?
+        run_stoppable(&mut command, session, cancelled)?
     };
     if output.status.success() {
         return Ok(output);
@@ -243,7 +243,12 @@ fn run_yt_dlp_with_auth(
     }
 }
 
-fn run_authenticated(command: &mut Command, session: &Session) -> Result<Output, &'static str> {
+/// Runs yt-dlp until it ends, the account is signed out or nobody needs the answer any more.
+fn run_stoppable(
+    command: &mut Command,
+    session: &Session,
+    cancelled: &AtomicBool,
+) -> Result<Output, &'static str> {
     fn drain(reader: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
         std::thread::spawn(move || {
             let mut reader = reader.take(2 * 1024 * 1024);
@@ -263,10 +268,17 @@ fn run_authenticated(command: &mut Command, session: &Session) -> Result<Output,
     let stdout = drain(child.stdout.take().expect("piped stdout"));
     let stderr = drain(child.stderr.take().expect("piped stderr"));
     let status = loop {
-        if !session.active() {
+        let stop = if !session.active() {
+            Some("Сессия YouTube завершена")
+        } else if cancelled.load(Ordering::Relaxed) {
+            Some("Поиск ссылки отменён")
+        } else {
+            None
+        };
+        if let Some(reason) = stop {
             let _ = child.kill();
             let _ = child.wait();
-            return Err("Сессия YouTube завершена");
+            return Err(reason);
         }
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -339,34 +351,85 @@ impl ResolvedCache {
         self.entries.remove(id);
     }
 
-    fn insert(&mut self, resolved: &ResolvedSource, now: SystemTime) {
+    fn insert(&mut self, id: &str, resolved: &ResolvedSource, now: SystemTime) {
         let deadline = resolved.signed_deadline().unwrap_or(now + DEFAULT_URL_TTL);
         if deadline <= now {
             return;
         }
         if self.entries.len() >= CACHE_CAPACITY
-            && !self.entries.contains_key(&resolved.item.id)
-            && let Some(id) = self
+            && !self.entries.contains_key(id)
+            && let Some(oldest) = self
                 .entries
                 .iter()
                 .min_by_key(|(_, (_, expiry))| expiry)
                 .map(|(id, _)| id.clone())
         {
-            self.entries.remove(&id);
+            self.entries.remove(&oldest);
         }
         self.entries
-            .insert(resolved.item.id.clone(), (resolved.clone(), deadline));
+            .insert(id.to_owned(), (resolved.clone(), deadline));
     }
 }
 
 static RESOLVED_CACHE: LazyLock<Mutex<ResolvedCache>> = LazyLock::new(Mutex::default);
 
-pub fn cached_resolved(id: &str) -> Option<ResolvedSource> {
-    RESOLVED_CACHE.lock().unwrap().get(id, SystemTime::now())
+/// Where the link of a track is kept; SoundCloud has nothing to do with the YouTube account.
+fn cache_key(session: &Session, item: &YtTrackItem) -> String {
+    if soundcloud::is_soundcloud(item) {
+        item.id.clone()
+    } else {
+        session.cache_key(&item.id)
+    }
 }
 
-pub fn invalidate_resolved(id: &str) {
-    RESOLVED_CACHE.lock().unwrap().invalidate(id);
+pub fn cached_resolved(session: &Session, item: &YtTrackItem) -> Option<ResolvedSource> {
+    RESOLVED_CACHE
+        .lock()
+        .unwrap()
+        .get(&cache_key(session, item), SystemTime::now())
+}
+
+pub fn invalidate_resolved(session: &Session, item: &YtTrackItem) {
+    RESOLVED_CACHE
+        .lock()
+        .unwrap()
+        .invalidate(&cache_key(session, item));
+}
+
+/// The last YouTube track needed yt-dlp: on a phone that is many seconds of work for the CPU.
+static NEEDS_HELPER: AtomicBool = AtomicBool::new(false);
+
+/// Getting the link of this track is likely to be a matter of a few small requests.
+pub fn resolves_cheaply(item: &YtTrackItem) -> bool {
+    soundcloud::is_soundcloud(item) || !NEEDS_HELPER.load(Ordering::Relaxed)
+}
+
+/// Links being looked for right now: when Next is pressed while that very track is being
+/// prepared, the answer is waited for instead of doing the same work twice.
+static LOOKED_FOR: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static LOOKED_FOR_DONE: Condvar = Condvar::new();
+
+struct LookingFor(String);
+
+impl LookingFor {
+    fn wait(key: String) -> Self {
+        let mut keys = LOOKED_FOR.lock().unwrap_or_else(|e| e.into_inner());
+        while keys.contains(&key) {
+            keys = LOOKED_FOR_DONE
+                .wait(keys)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        keys.push(key.clone());
+        Self(key)
+    }
+}
+
+impl Drop for LookingFor {
+    fn drop(&mut self) {
+        let mut keys = LOOKED_FOR.lock().unwrap_or_else(|e| e.into_inner());
+        keys.retain(|key| *key != self.0);
+        LOOKED_FOR_DONE.notify_all();
+    }
 }
 
 fn resolve_cached(
@@ -388,7 +451,7 @@ fn resolve_cached(
     let mut cache = cache.lock().unwrap();
     let now = SystemTime::now();
     if cache.generation == generation && (force_refresh || cache.get(id, now).is_none()) {
-        cache.insert(&resolved, now);
+        cache.insert(id, &resolved, now);
     }
     Ok(resolved)
 }
@@ -398,6 +461,8 @@ pub struct ResolveRequest {
     pub item: YtTrackItem,
     pub force_refresh: bool,
     pub session: Session,
+    /// The track plays later: its beginning is loaded as well, so that it starts at once.
+    pub ahead: bool,
 }
 
 pub struct ResolveResponse {
@@ -416,33 +481,26 @@ pub fn spawn_resolver(name: &str, responses: Sender<ResolveResponse>) -> Sender<
                 while let Ok(newer) = rx.try_recv() {
                     request = newer;
                 }
-                let resolve = || {
-                    yt_resolve(
-                        &agent,
-                        &request.item,
-                        request.force_refresh,
-                        &request.session,
-                    )
-                };
-                let result = if soundcloud::is_soundcloud(&request.item) {
-                    resolve_cached(
-                        &RESOLVED_CACHE,
-                        &request.item.id,
-                        request.force_refresh,
-                        || sc_resolve(&request.item),
-                    )
-                } else if !request.session.active() {
+                let soundcloud = soundcloud::is_soundcloud(&request.item);
+                let result = if !soundcloud && !request.session.active() {
                     Err("Сессия YouTube завершена".into())
-                } else if request.session.cookies().is_some() {
-                    resolve()
                 } else {
-                    resolve_cached(
-                        &RESOLVED_CACHE,
-                        &request.item.id,
-                        request.force_refresh,
-                        resolve,
-                    )
+                    let key = cache_key(&request.session, &request.item);
+                    let _looking = LookingFor::wait(key.clone());
+                    resolve_cached(&RESOLVED_CACHE, &key, request.force_refresh, || {
+                        if soundcloud {
+                            return sc_resolve(&request.item);
+                        }
+                        yt_resolve(
+                            &agent,
+                            &request.item,
+                            request.force_refresh,
+                            &request.session,
+                        )
+                    })
                 };
+                let next = result.as_ref().ok().filter(|_| request.ahead);
+                let next = next.map(|resolved| resolved.source.clone());
                 if responses
                     .send(ResolveResponse {
                         key: request.key,
@@ -451,6 +509,16 @@ pub fn spawn_resolver(name: &str, responses: Sender<ResolveResponse>) -> Sender<
                     .is_err()
                 {
                     break;
+                }
+                if let Some(TrackSource::HttpVod {
+                    url, ext, headers, ..
+                }) = next
+                {
+                    if ext == soundcloud::HLS_EXT {
+                        hls::warm(&url);
+                    } else {
+                        http_source::warm(&url, &headers);
+                    }
                 }
             }
         })
@@ -544,8 +612,7 @@ fn yt_resolve(
     }
     let helper = find_yt_dlp();
     let mut direct_error = None;
-    // On a phone the direct request is much faster than starting Python, so it goes first;
-    // yt-dlp with the account's cookies is the way past a "not a bot" check.
+    // On a phone the direct request is much faster than starting Python, so it goes first.
     if cfg!(target_os = "android") || session.cookies().is_none() || helper.is_none() {
         match innertube::try_fetch_player(agent, &item.id) {
             Ok(root) => match innertube::direct_audio(&root) {
@@ -560,6 +627,7 @@ fn yt_resolve(
                                 .call()
                                 .is_ok())
                     {
+                        NEEDS_HELPER.store(false, Ordering::Relaxed);
                         return Ok(resolved);
                     }
                     direct_error = Some("ссылка на аудио уже недействительна".to_owned());
@@ -574,16 +642,137 @@ fn yt_resolve(
     if let Some(error) = &direct_error {
         crate::app::android_log(&format!("direct: {error}"));
     }
-    let helper = helper.filter(|_| !cfg!(target_os = "android") || session.cookies().is_some());
-    let Some(bin) = helper else {
-        if cfg!(target_os = "android") {
-            return Err(direct_error.unwrap_or_else(|| "YouTube не ответил".into()));
+    if cfg!(target_os = "android") {
+        let mut ways: Vec<Way<ResolvedSource>> = Vec::new();
+        if let Some(bin) = helper {
+            // The quick client needs no JavaScript solved (ten and more seconds on a phone), but
+            // about every second link of it breaks off after the beginning. The thorough way
+            // starts at the same time, so that such a link costs no waiting.
+            let quick = (Session::Guest, QUICK_CLIENT);
+            let thorough = match session.cookies() {
+                Some(_) => (session.clone(), ALL_CLIENTS),
+                None => (Session::Guest, GUEST_CLIENTS),
+            };
+            for (session, clients) in [quick, thorough] {
+                let (bin, item, agent) = (bin.clone(), item.clone(), agent.clone());
+                ways.push(Box::new(move |cancelled| {
+                    let ask = || helper_resolve(&bin, &item, &session, clients, cancelled);
+                    let result = if clients == QUICK_CLIENT {
+                        whole_link(ask, |found| opens_to_the_end(&agent, found), cancelled)
+                    } else {
+                        ask()
+                    };
+                    tell_and_forget(clients, result, cancelled)
+                }));
+            }
         }
+        let Some(resolved) = first_found(ways) else {
+            // Why YouTube itself refused says more than how the ways around ended.
+            return Err(direct_error.unwrap_or_else(|| "YouTube не ответил".into()));
+        };
+        NEEDS_HELPER.store(true, Ordering::Relaxed);
+        return Ok(resolved);
+    }
+    let Some(bin) = helper else {
         return Err(format!(
             "{YT_DLP_BIN_NAME} не найден. Нажми I во вкладке YouTube, чтобы скачать."
         ));
     };
+    NEEDS_HELPER.store(true, Ordering::Relaxed);
+    helper_resolve(&bin, item, session, ALL_CLIENTS, &AtomicBool::new(false))
+}
 
+/// Which of YouTube's clients yt-dlp asks as.
+const ALL_CLIENTS: &str = "youtube:player_client=android_vr,ios,web,default";
+/// Without an account only yt-dlp's own choice gives links the direct request does not.
+const GUEST_CLIENTS: &str = "youtube:player_client=default;skip=hls,dash";
+/// The one of them whose links need no JavaScript.
+const QUICK_CLIENT: &str = "youtube:player_client=visionos;skip=hls,dash";
+
+/// One way to get something; it looks at the flag to learn that it is not needed any more.
+type Way<T> = Box<dyn FnOnce(&AtomicBool) -> Option<T> + Send>;
+
+/// What came of one way around YouTube's refusal goes to the phone's log: when a track doesn't
+/// play for somebody, that log is all there is to look at.
+fn tell_and_forget<T>(way: &str, result: Result<T, String>, cancelled: &AtomicBool) -> Option<T> {
+    #[cfg(target_os = "android")]
+    if !cancelled.load(Ordering::Relaxed) {
+        crate::app::android_log(&match &result {
+            Ok(_) => format!("{way}: found"),
+            Err(error) => format!("{way}: {error}"),
+        });
+    }
+    let _ = (way, cancelled);
+    result.ok()
+}
+
+/// Tries all ways at the same time and takes what is found first; the others are told to stop.
+fn first_found<T: Send + 'static>(ways: Vec<Way<T>>) -> Option<T> {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = bounded(ways.len());
+    for way in ways {
+        let (tx, cancelled) = (tx.clone(), cancelled.clone());
+        std::thread::spawn(move || tx.send(way(&cancelled)));
+    }
+    drop(tx);
+    let found = rx.iter().flatten().next();
+    cancelled.store(true, Ordering::Relaxed);
+    found
+}
+
+/// How many times the quick client is asked: whether its link is whole is a matter of chance.
+const QUICK_TRIES: usize = 3;
+
+fn whole_link<T>(
+    mut ask: impl FnMut() -> Result<T, String>,
+    is_whole: impl Fn(&T) -> bool,
+    cancelled: &AtomicBool,
+) -> Result<T, String> {
+    for _ in 0..QUICK_TRIES {
+        let found = ask()?;
+        if is_whole(&found) {
+            return Ok(found);
+        }
+        if cancelled.load(Ordering::Relaxed) {
+            break;
+        }
+    }
+    Err("ссылки обрываются после начала".into())
+}
+
+/// Some links of YouTube give the first megabyte only and answer 403 after that.
+fn opens_to_the_end(agent: &ureq::Agent, found: &ResolvedSource) -> bool {
+    let TrackSource::HttpVod { url, headers, .. } = &found.source else {
+        return true;
+    };
+    let length = url::Url::parse(url).ok().and_then(|url| {
+        let (_, length) = url.query_pairs().find(|(key, _)| key == "clen")?;
+        length.parse::<u64>().ok()
+    });
+    let Some(last) = length.and_then(|length| length.checked_sub(1)) else {
+        return false;
+    };
+    let mut request = agent.get(url);
+    for (name, value) in headers {
+        request = request.header(name, value);
+    }
+    request
+        .header(
+            "Range",
+            format!("bytes={}-{last}", last.saturating_sub(1023)),
+        )
+        .call()
+        .is_ok()
+}
+
+/// The link yt-dlp finds, with the account's cookies if there is an account.
+fn helper_resolve(
+    bin: &PathBuf,
+    item: &YtTrackItem,
+    session: &Session,
+    clients: &str,
+    cancelled: &AtomicBool,
+) -> Result<ResolvedSource, String> {
     let url = format!("https://music.youtube.com/watch?v={}", item.id);
     let mut args = vec![
         "--ignore-config",
@@ -593,8 +782,7 @@ fn yt_resolve(
         "8",
         "--skip-download",
         "--extractor-args",
-        // Preserve the helper's compatible clients in the same process.
-        "youtube:player_client=android_vr,ios,web,default",
+        clients,
         "-f",
         "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio",
         "--print",
@@ -607,10 +795,10 @@ fn yt_resolve(
         args.insert(0, "--force-ipv4");
     }
     let started = std::time::Instant::now();
-    let out = run_yt_dlp_with_auth(&bin, &args, session);
+    let out = run_yt_dlp_with_auth(bin, &args, session, cancelled);
     #[cfg(target_os = "android")]
     crate::app::android_log(&format!(
-        "yt-dlp: {} in {} ms",
+        "yt-dlp [{clients}]: {} in {} ms",
         if out.is_ok() { "resolved" } else { "failed" },
         started.elapsed().as_millis()
     ));
@@ -692,14 +880,17 @@ fn yt_download(
         return soundcloud::download(item, dest_dir, mp3);
     }
     // Without yt-dlp, and first of all on a phone: save the stream the player itself uses.
-    // On a phone yt-dlp (with the account's cookies) is only the way past a "not a bot" check.
+    // On a phone yt-dlp is slow, so it comes last there.
     let helper = find_yt_dlp();
     let Some(bin) = helper.clone().filter(|_| !cfg!(target_os = "android")) else {
         let direct = yt_download_direct(item, dest_dir, mp3);
-        let Some(bin) = helper.filter(|_| direct.is_err() && session.cookies().is_some()) else {
+        if direct.is_ok() || !cfg!(target_os = "android") {
+            return direct;
+        }
+        let Some(bin) = helper else {
             return direct;
         };
-        return yt_download_helper(&bin, item, dest_dir, session, mp3);
+        return yt_download_helper(&bin, item, dest_dir, session, mp3).or(direct);
     };
     yt_download_helper(&bin, item, dest_dir, session, mp3)
 }
@@ -731,7 +922,7 @@ fn yt_download_helper(
     }
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
 
-    let output = run_yt_dlp_with_auth(bin, &args, session)?;
+    let output = run_yt_dlp_with_auth(bin, &args, session, &AtomicBool::new(false))?;
     let info = String::from_utf8_lossy(&output.stdout)
         .lines()
         .rev()
@@ -1070,6 +1261,98 @@ mod tests {
     }
 
     #[test]
+    fn a_broken_quick_link_is_asked_for_again() {
+        let running = AtomicBool::new(false);
+        let asked = std::cell::Cell::new(0);
+        let next = || {
+            asked.set(asked.get() + 1);
+            Ok(asked.get())
+        };
+        assert_eq!(whole_link(next, |n| *n == 2, &running), Ok(2));
+        assert!(whole_link(next, |_| false, &running).is_err());
+        assert_eq!(asked.get(), 2 + QUICK_TRIES);
+        // The other way has found the track meanwhile.
+        let stopped = AtomicBool::new(true);
+        assert!(whole_link(next, |_| false, &stopped).is_err());
+        assert_eq!(asked.get(), 3 + QUICK_TRIES);
+    }
+
+    #[test]
+    fn the_same_link_is_looked_for_once_at_a_time() {
+        let first = LookingFor::wait("test-same".into());
+        let _other = LookingFor::wait("test-other".into());
+        let (tx, rx) = bounded(1);
+        let second = std::thread::spawn(move || {
+            let _second = LookingFor::wait("test-same".into());
+            tx.send(()).unwrap();
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+        drop(first);
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        second.join().unwrap();
+    }
+
+    #[test]
+    fn the_first_way_that_finds_something_stops_the_other() {
+        let (stopped, was_stopped) = bounded(1);
+        let endless: Way<u8> = Box::new(move |cancelled| {
+            while !cancelled.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let _ = stopped.send(());
+            None
+        });
+        let quick: Way<u8> = Box::new(|_| Some(1));
+        assert_eq!(first_found(vec![quick, endless]), Some(1));
+        was_stopped.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // One way finds nothing: the other one is waited for.
+        let nothing: Way<u8> = Box::new(|_| None);
+        let slow: Way<u8> = Box::new(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            Some(2)
+        });
+        assert_eq!(first_found(vec![nothing, slow]), Some(2));
+
+        let nothing: Way<u8> = Box::new(|_| None);
+        assert_eq!(first_found(vec![nothing]), None);
+        assert_eq!(first_found::<u8>(Vec::new()), None);
+    }
+
+    #[test]
+    fn a_link_that_breaks_off_after_the_beginning_is_not_taken() {
+        use crate::core::ytm::test_http::server;
+
+        let (base, worker) = server(2, |index, request| {
+            assert!(request.target.starts_with("/videoplayback"));
+            (if index == 0 { 206 } else { 403 }, Value::Null)
+        });
+        let link = |query: &str| ResolvedSource {
+            item: YtTrackItem {
+                id: "SampleID001".into(),
+                title: String::new(),
+                artist: String::new(),
+                webpage_url: String::new(),
+                duration_ms: None,
+                thumbnail: None,
+            },
+            source: TrackSource::HttpVod {
+                url: format!("{base}/videoplayback{query}"),
+                ext: "webm".into(),
+                headers: Vec::new(),
+                cover_url: None,
+            },
+            duration_ms: None,
+        };
+        let agent = innertube::player_agent();
+        assert!(opens_to_the_end(&agent, &link("?clen=5000")));
+        assert!(!opens_to_the_end(&agent, &link("?clen=5000")));
+        // Its length is unknown, so it can't be checked.
+        assert!(!opens_to_the_end(&agent, &link("")));
+        worker.join().unwrap();
+    }
+
+    #[test]
     fn downloads_take_the_best_original_audio_and_report_where_it_went() {
         let url = "https://music.youtube.com/watch?v=SampleID001";
         let args = download_args("D:/Music/%(title)s.%(ext)s", url);
@@ -1099,7 +1382,7 @@ mod tests {
         let now = UNIX_EPOCH + Duration::from_secs(1_000);
         let mut cache = ResolvedCache::default();
         let signed = source("https://example.com/audio?expire=1300");
-        cache.insert(&signed, now);
+        cache.insert(&signed.item.id, &signed, now);
         assert!(
             cache
                 .get(&signed.item.id, now + Duration::from_secs(239))
@@ -1111,7 +1394,7 @@ mod tests {
                 .is_none()
         );
         let unsigned = source("https://example.com/audio");
-        cache.insert(&unsigned, now);
+        cache.insert(&unsigned.item.id, &unsigned, now);
         assert!(
             cache
                 .get(
@@ -1125,6 +1408,24 @@ mod tests {
                 .get(&unsigned.item.id, now + DEFAULT_URL_TTL)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn links_of_one_account_are_not_used_by_another() {
+        let item = source("https://example.com/audio").item;
+        let (alice, bob) = (
+            Session::fixture_cookies("Alice"),
+            Session::fixture_cookies("Bob"),
+        );
+        let keys = [&Session::Guest, &alice, &bob].map(|session| cache_key(session, &item));
+        assert_eq!(keys[0], item.id);
+        assert!(keys[1] != keys[0] && keys[1] != keys[2] && keys[2] != keys[0]);
+        assert_eq!(cache_key(&alice.clone(), &item), keys[1]);
+        let cloud = YtTrackItem {
+            id: "sc:42".into(),
+            ..item
+        };
+        assert_eq!(cache_key(&alice, &cloud), cache_key(&bob, &cloud));
     }
 
     #[test]
@@ -1151,5 +1452,49 @@ mod tests {
         assert!(
             matches!(cached.source, TrackSource::HttpVod { url, .. } if url.ends_with("/fresh"))
         );
+    }
+}
+
+#[cfg(test)]
+mod network_tests {
+    use super::*;
+    use crate::core::audio::decode::{DecodeStep, TrackDecoder};
+    use crate::core::types::Playable;
+    use std::time::Instant;
+
+    /// Run by hand: `cargo test --lib live_start_time -- --ignored --nocapture`.
+    /// From a tap on a track to the sixteen blocks the player starts with.
+    #[test]
+    #[ignore = "needs the network"]
+    fn live_start_time() {
+        let agent = innertube::player_agent();
+        for id in ["dQw4w9WgXcQ", "fJ9rUzIMcZQ", "kJQP7kiw5Fk", "9bZkp7q19f0"] {
+            let item = YtTrackItem {
+                id: id.into(),
+                title: format!("YouTube · {id}"),
+                artist: "YouTube".into(),
+                webpage_url: String::new(),
+                duration_ms: None,
+                thumbnail: None,
+            };
+            let started = Instant::now();
+            let Ok(resolved) = yt_resolve(&agent, &item, false, &Session::Guest) else {
+                println!("{id}: not available");
+                continue;
+            };
+            let link = started.elapsed();
+            let playable = Playable {
+                track_id: 1,
+                source: resolved.source,
+                title: String::new(),
+                artist: String::new(),
+                duration_ms: resolved.duration_ms,
+            };
+            let mut decoder = TrackDecoder::open(&playable, 48_000, 2, None).unwrap();
+            for _ in 0..16 {
+                assert!(matches!(decoder.next_block(0), DecodeStep::Block(_)));
+            }
+            println!("{id}: link {link:?}, sound {:?}", started.elapsed());
+        }
     }
 }

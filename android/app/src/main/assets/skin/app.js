@@ -201,14 +201,14 @@ const App = (() => {
       settingsOn: V.page === 'settings', openSettings: show('settings'), openPlayer: show('player'), close: show('list'),
       views: keep('views', l.view, () => choice(['Треки', 'Альбомы', 'Артисты', 'Плейлисты'], l.view, (i) => () => { V.top = 0; V.restore = true; act('view', i)(); })),
       q: search, setQ: (e) => { const q = e.target.value; clearTimeout(typing); typing = setTimeout(() => { V.top = 0; V.restore = true; act('search', q)(); }, 150); },
-      find: (e) => { e.preventDefault?.(); if (e.key && e.key !== 'Enter') return; clearTimeout(typing); V.top = 0; V.restore = true; send('search', e.target.value); act('submit')(); e.target.blur(); },
+      find: (e) => { if (e.key && e.key !== 'Enter') return; e.preventDefault?.(); clearTimeout(typing); V.top = 0; V.restore = true; send('search', e.target.value); act('submit')(); e.target.blur(); },
       now: keep('now', [p.id, p.title, p.artist], () => ({ title: p.title || 'Ничего не играет', artist: p.artist || (p.id ? '' : 'выбери трек'), img: picture(p.id, 200) || 'note.svg' })),
       inside: !!place, outside: !place, placeT: place?.title || '', placeS: place ? [place.subtitle, place.tracks].filter(Boolean).join(', ') : '', placeImg: picture(place?.cover, 400), hasTracks: place ? !/^0 /.test(place.tracks) : false,
       up: act('up'), playAll: () => { act('playAll')(); show('player')(); },
       sortL: l.sort, sortT: act('sort'), sortA: l.sortDown ? '↓' : '↑', sortD: act('sortDown'), sortable: l.view === 0 && !place,
       ...visibleRows(), none: !S.rows.length, noneT: l.scanning ? `сканирую папку… ${l.scanned}` : l.search ? 'ничего не найдено' : l.folder ? 'здесь нет треков' : 'выбери папку с музыкой в настройках',
       // YouTube and SoundCloud
-      yt: sc ? tracks() : shelves(), ytT: y.title || '', ytBack: act('ytBack'), ytCan: !sc && !!y.back, ytMsg: sc ? cloudSays(c) : y.message, ytSign: !sc && y.message && !y.signedIn && !/(…|\.\.\.)$/.test(y.message), wave: !sc ? act('ytWave') : c.items.length ? act('scOpen', 0) : null, waveT: sc ? 'Играть всё' : 'Моя волна', waveS: sc ? c.title || 'SoundCloud' : 'бесконечная подборка', hasChips: !sc, ytHome: y.root,
+      yt: sc ? tracks() : shelves(), ytT: y.title || '', ytBack: act('ytBack'), ytCan: !sc && !!y.back, ytMsg: sc ? cloudSays(c) : y.message, ytSign: !sc && y.wantsSignIn, wave: !sc ? act('ytWave') : c.items.length ? act('scOpen', 0) : null, waveT: sc ? 'Играть всё' : 'Моя волна', waveS: sc ? c.title || 'SoundCloud' : 'бесконечная подборка', hasChips: !sc, ytHome: y.root,
       covG: covers, covL: !covers, cov: keep('cov', covers, () => choice(['обложки', 'текст'], covers ? 0 : 1, (i) => () => { if ((i === 0) !== covers) act('streamView')(); })),
       chips: keep('chips', [y.section, y.signedIn, y.moods, y.root], () => [
         ...[['home', 'Главная'], ['explore', 'Обзор'], ...(y.signedIn ? [['library', 'Моё'], ['likes', 'Лайки']] : [])].map(([id, label]) => ({ label, on: y.section === id, pick: act('ytSection', id) })),

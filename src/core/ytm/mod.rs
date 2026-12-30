@@ -11,4 +11,4 @@ pub mod secrets;
 pub mod session;
 
 #[cfg(test)]
-mod test_http;
+pub(crate) mod test_http;

@@ -1,7 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Seek, SeekFrom};
-use std::sync::Mutex;
-use std::thread::JoinHandle;
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::Duration;
 use symphonia::core::io::MediaSource;
 
@@ -10,6 +9,78 @@ const MAX_CACHED_PAGES: usize = 96;
 pub const EXPIRED_URL: &str = "Срок действия ссылки на аудио истёк";
 pub const NETWORK_ERROR: &str = "Ошибка HTTP-потока";
 
+/// A page of the file, readable while the rest of it is still on its way.
+#[derive(Default)]
+struct Page {
+    state: Mutex<PageState>,
+    grown: Condvar,
+}
+
+#[derive(Default)]
+struct PageState {
+    data: Vec<u8>,
+    /// Set once nothing more will come.
+    end: Option<Result<(), (io::ErrorKind, String)>>,
+}
+
+impl Page {
+    /// Copies what there is from `offset`, waiting for the first byte. The flag says that the
+    /// whole page (`length` bytes) is here.
+    fn read(&self, offset: usize, length: usize, buf: &mut [u8]) -> io::Result<(usize, bool)> {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if state.data.len() > offset {
+                let count = (state.data.len() - offset).min(buf.len());
+                buf[..count].copy_from_slice(&state.data[offset..offset + count]);
+                return Ok((count, state.data.len() == length));
+            }
+            match &state.end {
+                Some(Err((kind, message))) => return Err(io::Error::new(*kind, message.clone())),
+                Some(Ok(())) => return Err(invalid_range()),
+                None => state = self.grown.wait(state).unwrap(),
+            }
+        }
+    }
+
+    fn failed(&self) -> bool {
+        matches!(self.state.lock().unwrap().end, Some(Err(_)))
+    }
+
+    fn finish(&self, end: Result<(), io::Error>) {
+        self.state.lock().unwrap().end = Some(end.map_err(|e| (e.kind(), e.to_string())));
+        self.grown.notify_all();
+    }
+
+    /// Takes the body of an answer in as it arrives, up to `length` bytes of the page in all.
+    fn fill(self: &Arc<Self>, body: impl Read, length: usize) -> io::Result<()> {
+        // One byte more than asked for shows a server that sends the wrong range.
+        let have = self.state.lock().unwrap().data.len();
+        let mut body = body.take((length - have) as u64 + 1);
+        let mut chunk = [0; 16 * 1024];
+        loop {
+            // The track was skipped: nobody will read the rest.
+            if Arc::strong_count(self) == 1 {
+                return Ok(());
+            }
+            let count = body.read(&mut chunk)?;
+            let mut state = self.state.lock().unwrap();
+            if count == 0 {
+                return if state.data.len() == length {
+                    Ok(())
+                } else {
+                    Err(io::ErrorKind::UnexpectedEof.into())
+                };
+            }
+            if state.data.len() + count > length {
+                return Err(invalid_range());
+            }
+            state.data.extend_from_slice(&chunk[..count]);
+            drop(state);
+            self.grown.notify_all();
+        }
+    }
+}
+
 pub struct RangeMediaSource {
     agent: ureq::Agent,
     url: String,
@@ -17,24 +88,62 @@ pub struct RangeMediaSource {
     total_len: Option<u64>,
     sequential: Option<Mutex<ureq::BodyReader<'static>>>,
     pos: u64,
-    cache: HashMap<u64, Vec<u8>>,
+    cache: HashMap<u64, Arc<Page>>,
     lru: VecDeque<u64>,
     /// The page after the one being read, on its way in a thread of its own: the audio thread
     /// reads here, and a request of its own would eat up the decoded sound.
-    ahead: Option<(u64, JoinHandle<io::Result<Vec<u8>>>)>,
+    ahead: Option<(u64, Arc<Page>)>,
+}
+
+/// One agent for all tracks: a page every quarter of a minute or so goes over the connection
+/// that is already there, without a new TLS handshake.
+static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
+    ureq::Agent::config_builder()
+        .ip_family(crate::core::ytm::innertube::ip_family())
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_recv_response(Some(Duration::from_secs(15)))
+        .timeout_recv_body(Some(Duration::from_secs(20)))
+        .max_idle_age(Duration::from_secs(90))
+        .build()
+        .new_agent()
+});
+
+/// Beginnings of tracks that are likely to be played next, by URL.
+static WARM: Mutex<Vec<(String, RangeMediaSource)>> = Mutex::new(Vec::new());
+const MAX_WARM: usize = 2;
+
+/// Opens the source of the next track beforehand: it then starts at once.
+pub fn warm(url: &str, headers: &[(String, String)]) {
+    if WARM.lock().unwrap().iter().any(|(known, _)| known == url) {
+        return;
+    }
+    if let Ok(source) = RangeMediaSource::connect(url.to_owned(), headers.to_vec())
+        && source.is_seekable()
+    {
+        let mut warm = WARM.lock().unwrap();
+        if warm.len() == MAX_WARM {
+            warm.remove(0);
+        }
+        warm.push((url.to_owned(), source));
+    }
 }
 
 impl RangeMediaSource {
     pub fn open(url: String, headers: Vec<(String, String)>) -> io::Result<Self> {
-        let agent = ureq::Agent::config_builder()
-            .ip_family(crate::core::ytm::innertube::ip_family())
-            .timeout_connect(Some(Duration::from_secs(10)))
-            .timeout_recv_response(Some(Duration::from_secs(15)))
-            .timeout_recv_body(Some(Duration::from_secs(20)))
-            .build()
-            .new_agent();
+        let ready = {
+            let mut warm = WARM.lock().unwrap();
+            let at = warm.iter().position(|(known, _)| *known == url);
+            at.map(|at| warm.remove(at).1)
+        };
+        match ready {
+            Some(source) if !source.cache[&0].failed() => Ok(source),
+            _ => Self::connect(url, headers),
+        }
+    }
+
+    fn connect(url: String, headers: Vec<(String, String)>) -> io::Result<Self> {
         let mut source = Self {
-            agent,
+            agent: AGENT.clone(),
             url,
             headers,
             total_len: None,
@@ -45,7 +154,7 @@ impl RangeMediaSource {
             ahead: None,
         };
         let end = PAGE_SIZE as u64 - 1;
-        let mut response = request(&source.agent, &source.url, &source.headers, 0, end)?;
+        let response = request(&source.agent, &source.url, &source.headers, 0, end)?;
         if response.status().as_u16() == 200 {
             source.total_len = response
                 .headers()
@@ -54,79 +163,112 @@ impl RangeMediaSource {
                 .and_then(|value| value.parse().ok());
             source.sequential = Some(Mutex::new(response.into_body().into_reader()));
         } else {
-            let (total, data) = read_range(&mut response, 0, end, None)?;
+            let total = check_range(&response, 0, end, None)?;
             source.total_len = Some(total);
-            source.insert_page(0, data);
+            let page = source.spawn_page(0, &RETRIES, Some(response))?;
+            source.insert_page(0, page);
         }
         Ok(source)
     }
 
-    fn insert_page(&mut self, index: u64, data: Vec<u8>) {
+    fn page_len(&self, index: u64) -> usize {
+        let start = index * PAGE_SIZE as u64;
+        (self.total_len.unwrap_or(0).saturating_sub(start)).min(PAGE_SIZE as u64) as usize
+    }
+
+    /// Starts loading a page; `answer` is a checked answer that already brings it.
+    fn spawn_page(
+        &self,
+        index: u64,
+        pauses: &'static [u64],
+        answer: Option<ureq::http::Response<ureq::Body>>,
+    ) -> io::Result<Arc<Page>> {
+        let page = Arc::new(Page::default());
+        let (agent, url, headers) = (self.agent.clone(), self.url.clone(), self.headers.clone());
+        let (total, length) = (self.total_len.unwrap_or(0), self.page_len(index));
+        let filled = page.clone();
+        std::thread::Builder::new()
+            .name("read-ahead".into())
+            .spawn(move || {
+                let end = load_page(
+                    &agent, &url, &headers, index, total, length, pauses, answer, &filled,
+                );
+                filled.finish(end);
+            })?;
+        Ok(page)
+    }
+
+    fn insert_page(&mut self, index: u64, page: Arc<Page>) {
         if self.lru.len() == MAX_CACHED_PAGES
             && let Some(old) = self.lru.pop_front()
         {
             self.cache.remove(&old);
         }
-        self.cache.insert(index, data);
+        self.cache.insert(index, page);
         self.lru.push_back(index);
     }
 
-    fn fetch_page(&mut self, index: u64) -> io::Result<&[u8]> {
-        if self.lru.back() == Some(&index) {
-            self.look_ahead(index + 1);
-            return Ok(&self.cache[&index]);
-        }
+    fn forget_page(&mut self, index: u64) {
+        self.cache.remove(&index);
+        self.lru.retain(|&page| page != index);
+    }
+
+    /// The page and whether it was asked for ahead of time.
+    fn page(&mut self, index: u64) -> io::Result<(Arc<Page>, bool)> {
         if let Some(position) = self.lru.iter().position(|&page| page == index) {
-            self.lru.remove(position);
-            self.lru.push_back(index);
-        } else {
-            // A page that has failed on its way here is asked for just once more: this thread also
-            // has to hear Pause and Next.
-            let mut tries = &RETRIES[..];
-            let ready = match self.ahead.take() {
-                Some((page, worker)) if page == index => {
-                    let page = worker.join().ok().and_then(std::result::Result::ok);
-                    if page.is_none() {
-                        tries = &[];
-                    }
-                    page
-                }
-                other => {
-                    self.ahead = other;
-                    None
-                }
-            };
-            let data = match ready {
-                Some(data) => data,
-                None => load_page(
-                    &self.agent,
-                    &self.url,
-                    &self.headers,
-                    index,
-                    self.total_len.unwrap(),
-                    tries,
-                )?,
-            };
-            self.insert_page(index, data);
+            if position + 1 != self.lru.len() {
+                self.lru.remove(position);
+                self.lru.push_back(index);
+            }
+            return Ok((self.cache[&index].clone(), false));
         }
-        self.look_ahead(index + 1);
-        Ok(&self.cache[&index])
+        let (page, early) = match self.ahead.take() {
+            Some((ahead, page)) if ahead == index => (page, true),
+            other => {
+                self.ahead = other;
+                (self.spawn_page(index, &RETRIES, None)?, false)
+            }
+        };
+        self.insert_page(index, page.clone());
+        Ok((page, early))
+    }
+
+    fn read_page(&mut self, index: u64, offset: usize, buf: &mut [u8]) -> io::Result<usize> {
+        let length = self.page_len(index);
+        let (page, early) = self.page(index)?;
+        let mut read = page.read(offset, length, buf);
+        if read.is_err() {
+            self.forget_page(index);
+            if early {
+                // A page that has failed on its way here is asked for just once more: this thread
+                // also has to hear Pause and Next.
+                let page = self.spawn_page(index, &[], None)?;
+                self.insert_page(index, page.clone());
+                read = page.read(offset, length, buf);
+                if read.is_err() {
+                    self.forget_page(index);
+                }
+            }
+        }
+        let (count, whole) = read?;
+        // The next page must not take the line from the one that is still coming.
+        if whole {
+            self.look_ahead(index + 1);
+        }
+        Ok(count)
     }
 
     fn look_ahead(&mut self, index: u64) {
-        let total = self.total_len.unwrap_or(0);
-        if index * PAGE_SIZE as u64 >= total
+        if self.page_len(index) == 0
             || self.cache.contains_key(&index)
             || self.ahead.as_ref().is_some_and(|(page, _)| *page == index)
         {
             return;
         }
-        let (agent, url, headers) = (self.agent.clone(), self.url.clone(), self.headers.clone());
-        self.ahead = std::thread::Builder::new()
-            .name("read-ahead".into())
-            .spawn(move || load_page(&agent, &url, &headers, index, total, &RETRIES))
+        self.ahead = self
+            .spawn_page(index, &RETRIES, None)
             .ok()
-            .map(|worker| (index, worker));
+            .map(|page| (index, page));
     }
 }
 
@@ -157,23 +299,34 @@ fn request(
 /// Pauses before the tries that follow a lost connection, in milliseconds.
 const RETRIES: [u64; 2] = [300, 1500];
 
-/// One page. A lost connection (a phone going from Wi-Fi to mobile) is tried again after `pauses`.
+/// One page. A lost connection (a phone going from Wi-Fi to mobile) is tried again after `pauses`,
+/// from the byte where it broke off.
+#[allow(clippy::too_many_arguments)]
 fn load_page(
     agent: &ureq::Agent,
     url: &str,
     headers: &[(String, String)],
     index: u64,
     total: u64,
+    length: usize,
     pauses: &[u64],
-) -> io::Result<Vec<u8>> {
+    mut answer: Option<ureq::http::Response<ureq::Body>>,
+    page: &Arc<Page>,
+) -> io::Result<()> {
     let start = index * PAGE_SIZE as u64;
-    let end = start.saturating_add(PAGE_SIZE as u64 - 1);
+    let end = start + length as u64 - 1;
     let mut pauses = pauses.iter().copied();
     loop {
-        let page = request(agent, url, headers, start, end.min(total - 1))
-            .and_then(|mut response| read_range(&mut response, start, end, Some(total)));
-        match page {
-            Ok((_, data)) => return Ok(data),
+        let from = start + page.state.lock().unwrap().data.len() as u64;
+        let filled = match answer.take() {
+            Some(response) => Ok(response),
+            None => request(agent, url, headers, from, end).and_then(|response| {
+                check_range(&response, from, end, Some(total)).map(|_| response)
+            }),
+        }
+        .and_then(|response| page.fill(response.into_body().into_reader(), length));
+        match filled {
+            Ok(()) => return Ok(()),
             Err(error)
                 if matches!(
                     error.kind(),
@@ -183,58 +336,50 @@ fn load_page(
                 return Err(error);
             }
             Err(error) => match pauses.next() {
-                Some(pause) => std::thread::sleep(Duration::from_millis(pause)),
-                None => {
-                    return Err(io::Error::other(format!("{NETWORK_ERROR}: {error}")));
+                Some(pause) if Arc::strong_count(page) > 1 => {
+                    std::thread::sleep(Duration::from_millis(pause));
                 }
+                _ => return Err(io::Error::other(format!("{NETWORK_ERROR}: {error}"))),
             },
         }
     }
 }
 
-fn read_range(
-    response: &mut ureq::http::Response<ureq::Body>,
+fn invalid_range() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "Некорректный ответ HTTP Range (206 / Content-Range)",
+    )
+}
+
+/// The answer brings exactly the range asked for; returns the length of the whole file.
+fn check_range(
+    response: &ureq::http::Response<ureq::Body>,
     start: u64,
     requested_end: u64,
     expected_total: Option<u64>,
-) -> io::Result<(u64, Vec<u8>)> {
-    let invalid = || {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Некорректный ответ HTTP Range (206 / Content-Range)",
-        )
-    };
+) -> io::Result<u64> {
     if response.status().as_u16() != 206 {
-        return Err(invalid());
+        return Err(invalid_range());
     }
     let value = response
         .headers()
         .get("content-range")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("bytes "))
-        .ok_or_else(invalid)?;
-    let (interval, total) = value.split_once('/').ok_or_else(invalid)?;
-    let (from, to) = interval.split_once('-').ok_or_else(invalid)?;
-    let total: u64 = total.parse().map_err(|_| invalid())?;
+        .ok_or_else(invalid_range)?;
+    let (interval, total) = value.split_once('/').ok_or_else(invalid_range)?;
+    let (from, to) = interval.split_once('-').ok_or_else(invalid_range)?;
+    let total: u64 = total.parse().map_err(|_| invalid_range())?;
     let end = requested_end.min(total.saturating_sub(1));
     if total <= start
         || expected_total.is_some_and(|known| known != total)
         || from.parse() != Ok(start)
         || to.parse() != Ok(end)
     {
-        return Err(invalid());
+        return Err(invalid_range());
     }
-    let length = end - start + 1;
-    let mut bytes = Vec::with_capacity(length as usize);
-    response
-        .body_mut()
-        .as_reader()
-        .take(length + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 != length {
-        return Err(invalid());
-    }
-    Ok((total, bytes))
+    Ok(total)
 }
 
 impl Read for RangeMediaSource {
@@ -249,9 +394,7 @@ impl Read for RangeMediaSource {
             return Ok(0);
         }
         let offset = (self.pos % PAGE_SIZE as u64) as usize;
-        let page = self.fetch_page(self.pos / PAGE_SIZE as u64)?;
-        let count = (page.len() - offset).min(buf.len());
-        buf[..count].copy_from_slice(&page[offset..offset + count]);
+        let count = self.read_page(self.pos / PAGE_SIZE as u64, offset, buf)?;
         self.pos += count as u64;
         Ok(count)
     }
@@ -290,7 +433,6 @@ pub(crate) mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread::{self, JoinHandle};
 
@@ -503,6 +645,78 @@ pub(crate) mod tests {
         assert_eq!(page[PAGE_SIZE - 1], 9);
         assert!(!failures.load(Ordering::Acquire));
         assert_eq!(server.requests().len(), 4);
+    }
+
+    /// A server that sends the first kilobytes, waits for `go`, then sends the rest.
+    fn slow_server(data: Vec<u8>, first: usize) -> (String, std::sync::mpsc::Sender<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/audio", listener.local_addr().unwrap());
+        let (go, wait) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 2048];
+            let _ = stream.read(&mut request);
+            let head = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: {0}\r\nContent-Range: bytes 0-{1}/{0}\r\n\r\n",
+                data.len(),
+                data.len() - 1
+            );
+            stream.write_all(head.as_bytes()).unwrap();
+            stream.write_all(&data[..first]).unwrap();
+            let _ = wait.recv();
+            let _ = stream.write_all(&data[first..]);
+        });
+        (url, go)
+    }
+
+    #[test]
+    fn the_beginning_is_readable_while_the_page_is_still_coming() {
+        let data: Vec<u8> = (0..100_000u32).map(|n| (n % 251) as u8).collect();
+        let (url, go) = slow_server(data.clone(), 20_000);
+        let mut source = RangeMediaSource::open(url, Vec::new()).unwrap();
+        // Would hang here if the whole page were waited for.
+        let mut start = vec![0; 20_000];
+        source.read_exact(&mut start).unwrap();
+        assert_eq!(start, data[..20_000]);
+        go.send(()).unwrap();
+        let mut rest = Vec::new();
+        source.read_to_end(&mut rest).unwrap();
+        assert_eq!(rest, data[20_000..]);
+    }
+
+    #[test]
+    fn a_page_that_breaks_off_goes_on_from_the_same_byte() {
+        let data: Vec<u8> = (0..90_000u32).map(|n| (n % 241) as u8).collect();
+        let (whole, broken) = (data.clone(), AtomicBool::new(true));
+        let server = Server::start(move |request| {
+            let mut answer = ranged_response(&whole, request);
+            if broken.swap(false, Ordering::AcqRel) {
+                answer.truncate(answer.len() - 50_000);
+            }
+            answer
+        });
+        let mut source = RangeMediaSource::open(server.url.clone(), Vec::new()).unwrap();
+        let mut bytes = Vec::new();
+        source.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, data);
+        let starts: Vec<_> = server.requests().iter().map(|r| range(r).0).collect();
+        assert_eq!(starts, [0, 40_000]);
+    }
+
+    #[test]
+    fn a_warm_source_is_used_once() {
+        let data = vec![4; 5_000];
+        let server = Server::start(move |request| ranged_response(&data, request));
+        warm(&server.url, &[]);
+        warm(&server.url, &[]);
+        assert_eq!(server.requests().len(), 1);
+        for requests in [1, 2] {
+            let mut source = RangeMediaSource::open(server.url.clone(), Vec::new()).unwrap();
+            let mut bytes = Vec::new();
+            source.read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes.len(), 5_000);
+            assert_eq!(server.requests().len(), requests);
+        }
     }
 
     #[test]

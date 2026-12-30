@@ -3,6 +3,7 @@ use super::data_api::{ApiError, decode};
 use super::model::{BrowseTarget, Continuation, Mutation, Occurrence, YtmPage, YtmShelfStatus};
 use serde_json::{Value, json};
 use std::io::Read;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -252,8 +253,18 @@ impl<'a> MusicApi<'a> {
 const PLAYER_VERSION: &str = "1.65.10";
 pub const PLAYER_USER_AGENT: &str = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
 
+/// One agent for every track, so that the next request goes over the open connection.
 pub fn player_agent() -> ureq::Agent {
+    static AGENT: LazyLock<ureq::Agent> = LazyLock::new(new_player_agent);
+    AGENT.clone()
+}
+
+fn new_player_agent() -> ureq::Agent {
     ureq::Agent::config_builder()
+        // The link works only from the address that asked for it: the same family as playback.
+        .ip_family(ip_family())
+        .timeout_connect(Some(Duration::from_secs(5)))
+        .max_idle_age(Duration::from_secs(90))
         // Phones on mobile data need longer for DNS + TLS + the ~100 KB answer.
         .timeout_global(Some(Duration::from_secs(if cfg!(target_os = "android") {
             15
@@ -299,13 +310,19 @@ fn fetch_player_once(agent: &ureq::Agent, video_id: &str) -> Result<Value, Strin
         .map_err(|_| "YouTube прислал непонятный ответ".to_owned())
 }
 
+/// YouTube does not trust the address and wants an account.
+pub fn asks_for_account(root: &Value) -> bool {
+    let status = &root["playabilityStatus"];
+    let reason = status["reason"].as_str().unwrap_or_default().to_lowercase();
+    status["status"].as_str() == Some("LOGIN_REQUIRED") && reason.contains("bot")
+}
+
 /// Why a player answer has no playable audio, in words for the status line.
 pub fn unplayable_reason(root: &Value) -> String {
     let status = &root["playabilityStatus"];
-    let reason = status["reason"].as_str().unwrap_or_default().to_lowercase();
-    if status["status"].as_str() == Some("LOGIN_REQUIRED") && reason.contains("bot") {
-        return "YouTube просит подтвердить, что ты не бот (так бывает через VPN и мобильный \
-                интернет). Войди в аккаунт: меню → Войти в YouTube"
+    if asks_for_account(root) {
+        return "YouTube не отдаёт этот трек без входа (так бывает через VPN и мобильный \
+                интернет). Помогает другой сервер VPN или вход: меню → Войти в YouTube"
             .to_owned();
     }
     match status["reason"]

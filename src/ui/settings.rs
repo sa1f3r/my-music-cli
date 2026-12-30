@@ -266,7 +266,7 @@ fn rows(app: &App) -> Vec<Row> {
         rows.push(Row::info(
             "helper",
             if app.ytm.capabilities.helper {
-                "yt-dlp · встроен, с аккаунтом проходит проверку «не бот»"
+                "yt-dlp · встроен, помогает, когда YouTube не отдаёт трек"
             } else {
                 "yt-dlp · распаковывается…"
             },

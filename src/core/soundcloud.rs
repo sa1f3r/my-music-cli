@@ -8,7 +8,7 @@ use crate::core::types::{TrackSource, YtTrackItem};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 use symphonia::core::formats::FormatReader;
 use url::Url;
@@ -88,8 +88,15 @@ pub fn is_soundcloud_url(text: &str) -> bool {
     })
 }
 
+/// One agent for every request: a track takes several, over one connection.
 fn agent() -> ureq::Agent {
+    static AGENT: LazyLock<ureq::Agent> = LazyLock::new(new_agent);
+    AGENT.clone()
+}
+
+fn new_agent() -> ureq::Agent {
     ureq::Agent::config_builder()
+        .max_idle_age(Duration::from_secs(90))
         .ip_family(crate::core::ytm::innertube::ip_family())
         .timeout_connect(Some(Duration::from_secs(8)))
         .timeout_global(Some(Duration::from_secs(20)))

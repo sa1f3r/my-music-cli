@@ -5,7 +5,7 @@ use super::model::*;
 use super::secrets::StoredSession;
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[derive(Clone, Default)]
 pub enum Session {
@@ -18,6 +18,13 @@ pub struct Account {
     pub name: String,
     access: Access,
     cancelled: Arc<AtomicBool>,
+    /// Tells this sign-in from any other, before or after it.
+    serial: u64,
+}
+
+fn next_serial() -> u64 {
+    static SERIAL: AtomicU64 = AtomicU64::new(1);
+    SERIAL.fetch_add(1, Ordering::Relaxed)
 }
 
 enum Access {
@@ -32,7 +39,17 @@ impl Session {
             name: name.into(),
             access: Access::Cookies(Arc::new(CookieJar::fixture())),
             cancelled: Arc::new(AtomicBool::new(false)),
+            serial: next_serial(),
         }))
+    }
+
+    /// The name a resolved track is kept under: links got with one account are never used by
+    /// another one or by a guest.
+    pub fn cache_key(&self, id: &str) -> String {
+        match self.account() {
+            Some(account) => format!("{}/{id}", account.serial),
+            None => id.to_owned(),
+        }
     }
 
     pub fn verify(
@@ -65,6 +82,7 @@ impl Session {
             name,
             access,
             cancelled,
+            serial: next_serial(),
         })))
     }
 

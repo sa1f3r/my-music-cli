@@ -118,7 +118,7 @@ impl QueueState {
         let next = current + 1;
         if next < self.entries.len() {
             Some(next)
-        } else if repeat == RepeatMode::All && !self.is_mix {
+        } else if repeat != RepeatMode::Off && !self.is_mix {
             Some(0)
         } else {
             None
@@ -194,6 +194,7 @@ mod tests {
         queue.move_to(2);
         assert_eq!(queue.next(RepeatMode::All, true), Some(0));
         assert_eq!(queue.next(RepeatMode::All, false), Some(0));
+        assert_eq!(queue.next(RepeatMode::One, false), Some(0));
         assert_eq!(queue.next(RepeatMode::Off, true), None);
         queue.is_mix = true;
         assert_eq!(queue.next(RepeatMode::All, true), None);

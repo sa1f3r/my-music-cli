@@ -58,21 +58,58 @@ object YtDlp {
             .joinToString(":") { File(packages, it).absolutePath + "/usr/lib" }
         val version = YoutubeDL.version(app)
         var script = File(base, "yt-dlp/yt-dlp")
+        var release = version ?: "shipped"
         if (version != null && version > FALLBACK) {
-            script = fallback(app) ?: script
+            fallback(app)?.let {
+                script = it
+                release = FALLBACK
+            }
         }
+        val environment = arrayOf(
+            "LD_LIBRARY_PATH=$libs",
+            "SSL_CERT_FILE=$python/usr/etc/tls/cert.pem",
+            "PATH=${System.getenv("PATH")}:$bin",
+            "PYTHONHOME=$python/usr",
+            "HOME=$python/usr",
+            "TMPDIR=${app.cacheDir.absolutePath}",
+        )
+        script = unpacked(app, "$bin/libpython.so", script, release, environment) ?: script
         Log.i("music", "yt-dlp $version -> ${script.name}, ready: ${script.exists()}")
         Native.setYtDlp(
             arrayOf("$bin/libpython.so", script.absolutePath, "$bin/libqjs.so"),
-            arrayOf(
-                "LD_LIBRARY_PATH=$libs",
-                "SSL_CERT_FILE=$python/usr/etc/tls/cert.pem",
-                "PATH=${System.getenv("PATH")}:$bin",
-                "PYTHONHOME=$python/usr",
-                "HOME=$python/usr",
-                "TMPDIR=${app.cacheDir.absolutePath}",
-            ),
+            environment,
         )
+    }
+
+    /**
+     * yt-dlp as a folder instead of a zip: Python can't keep compiled code for a zip and
+     * compiles it again for every track, which is 1.5 of the 2 seconds yt-dlp takes to start.
+     */
+    private fun unpacked(
+        app: Context, python: String, zip: File, release: String, environment: Array<String>,
+    ): File? {
+        val name = "yt-dlp-unpacked-$release-${zip.length()}"
+        val dir = File(app.noBackupFilesDir, name)
+        if (!File(dir, "__main__.py").exists()) {
+            val part = File(app.noBackupFilesDir, "$name.part")
+            part.deleteRecursively()
+            val code = "import sys,zipfile;zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])"
+            val run = ProcessBuilder(python, "-c", code, zip.absolutePath, part.absolutePath)
+                .redirectErrorStream(true)
+            environment.forEach { run.environment()[it.substringBefore('=')] = it.substringAfter('=') }
+            val process = run.start()
+            val output = process.inputStream.bufferedReader().readText()
+            if (process.waitFor() != 0 || !part.renameTo(dir)) {
+                Log.w("music", "yt-dlp unpacking: ${output.takeLast(300)}")
+                part.deleteRecursively()
+                return null
+            }
+            // Folders of earlier releases.
+            app.noBackupFilesDir.listFiles()
+                ?.filter { it.name.startsWith("yt-dlp-unpacked-") && it != dir }
+                ?.forEach { it.deleteRecursively() }
+        }
+        return dir
     }
 
     /** The last good release, fetched once from yt-dlp's own GitHub releases. */

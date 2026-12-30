@@ -7,7 +7,7 @@
 use crate::core::stream::http_source::EXPIRED_URL;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Cursor, Read};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::Duration;
 use symphonia::core::errors::{Error as SymError, Result as SymResult, SeekErrorKind};
 use symphonia::core::formats::probe::Hint;
@@ -96,8 +96,15 @@ fn http_error(error: ureq::Error) -> io::Error {
     }
 }
 
+/// One agent for every stream: segments go over the connections that are already open.
 pub fn agent() -> ureq::Agent {
+    static AGENT: LazyLock<ureq::Agent> = LazyLock::new(new_agent);
+    AGENT.clone()
+}
+
+fn new_agent() -> ureq::Agent {
     ureq::Agent::config_builder()
+        .max_idle_age(Duration::from_secs(90))
         .ip_family(crate::core::ytm::innertube::ip_family())
         .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_recv_response(Some(Duration::from_secs(15)))
@@ -197,12 +204,19 @@ impl Fetcher {
         }
     }
 
-    /// Segment `index`, waiting for it if needed; also starts fetching the ones after it and
-    /// forgets the ones far behind or ahead (after a seek).
+    /// Segment `index`, waiting for it if needed; then starts fetching the ones after it. They
+    /// do not take the line from the one that is waited for.
     fn get(&self, index: usize) -> io::Result<Arc<Vec<u8>>> {
-        for ahead in index..=index + self.ahead {
+        let bytes = self.wait(index)?;
+        for ahead in index + 1..=index + self.ahead {
             self.request(ahead);
         }
+        Ok(bytes)
+    }
+
+    /// Segment `index` alone; forgets the ones far behind or ahead (after a seek).
+    fn wait(&self, index: usize) -> io::Result<Arc<Vec<u8>>> {
+        self.request(index);
         let (lock, ready) = &*self.state;
         let mut state = lock.lock().unwrap();
         state
@@ -262,8 +276,29 @@ fn sym_io(error: io::Error) -> SymError {
     SymError::IoError(error)
 }
 
+/// The stream of the next track, opened beforehand.
+static WARM: Mutex<Option<(String, HlsReader)>> = Mutex::new(None);
+
+/// Opens the stream of the next track beforehand: it then starts at once.
+pub fn warm(url: &str) {
+    if matches!(&*WARM.lock().unwrap(), Some((known, _)) if known == url) {
+        return;
+    }
+    if let Ok(reader) = HlsReader::connect(url) {
+        *WARM.lock().unwrap() = Some((url.to_owned(), reader));
+    }
+}
+
 impl HlsReader {
     pub fn open(url: &str) -> Result<Self, String> {
+        let ready = WARM.lock().unwrap().take_if(|(known, _)| known == url);
+        match ready {
+            Some((_, reader)) => Ok(reader),
+            None => Self::connect(url),
+        }
+    }
+
+    fn connect(url: &str) -> Result<Self, String> {
         let agent = agent();
         let playlist = load_playlist(&agent, url)?;
         Self::from_playlist(agent, playlist, PLAYBACK_AHEAD)
@@ -276,10 +311,6 @@ impl HlsReader {
         ahead: usize,
     ) -> Result<Self, String> {
         let total_secs = playlist.duration_secs();
-        let init = match &playlist.init {
-            Some(url) => Arc::new(get_bytes(&agent, url).map_err(|e| e.to_string())?),
-            None => Arc::new(Vec::new()),
-        };
         let hint_ext = playlist.init.is_none().then(|| {
             let path = playlist.segments[0].0.split('?').next().unwrap_or("");
             path.rsplit('.')
@@ -298,6 +329,12 @@ impl HlsReader {
             ahead,
             urls: Arc::new(playlist.segments.into_iter().map(|(url, _)| url).collect()),
             state: Arc::default(),
+        };
+        // Both are needed to start: they come at the same time.
+        fetcher.request(0);
+        let init = match &playlist.init {
+            Some(url) => Arc::new(get_bytes(&fetcher.agent, url).map_err(|e| e.to_string())?),
+            None => Arc::new(Vec::new()),
         };
         let first = fetcher.get(0).map_err(|e| e.to_string())?;
         let inner = open_segment(&init, &first, hint_ext.as_deref())
