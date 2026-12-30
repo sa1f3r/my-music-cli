@@ -91,3 +91,6 @@ button:active{scale:.96}
 #screen .spn{animation-duration:8s;animation-timing-function:steps(120)}
 [data-on=false] *{animation-play-state:paused!important}
 @media (prefers-reduced-motion:reduce){*{animation:none!important}}
+/* Four names in the tabs: the spare room is shared equally between them. */
+.app .nav button{flex:1 1 auto;padding:0 3px;font-size:15px;white-space:nowrap}
+.app .nav button:last-child{flex:0 0 44px!important;padding:0}

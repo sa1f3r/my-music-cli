@@ -7,10 +7,11 @@ const App = (() => {
   const COVERS = ['диск', 'плитка', 'статика'], GLYPHS = ['ascii', 'pixel', 'hd'];
   const COVER_ICONS = ['disc', 'tile', 'still'], HUDS = { deck: 'lcd', pixel: 'scr', turntable: 'gl', console: 'scr2' };
   const VISUALIZERS = ['столбики', 'вокруг', 'осцилл.', 'кольцо', 'вектор', 'выкл'];
+  const TABS = ['local', 'youtube', 'soundcloud', 'radio'];
   const FOLDER = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40"><rect width="40" height="40" fill="#35586a"/><path d="M8 12h9l3 4h12v14H8z" fill="#ffd98a"/></svg>');
 
   // What the engine says, and what only the screen knows.
-  const S = { player: {}, lyrics: { kind: 'none', lines: [] }, rows: [], local: { crumbs: [] }, youtube: { shelves: [], moods: [] }, radio: { stations: [] }, settings: {} };
+  const S = { player: {}, lyrics: { kind: 'none', lines: [] }, rows: [], local: { crumbs: [] }, youtube: { shelves: [], moods: [] }, soundcloud: { items: [] }, radio: { stations: [] }, settings: {} };
   const V = { page: 'list', text: false, top: 0, height: 700, line: 60, columns: 1 };
   const stage = new Stage();
   let rev = 0, theme = '', palette = -1, look = {}, view = null, screen = '', heardAt = 0, tops = {}, typing = 0;
@@ -23,7 +24,7 @@ const App = (() => {
   const fps = () => Phone.fps?.() || 30;
   const clock = (ms) => { const s = Math.max(0, Math.floor(ms / 1000)); const m = Math.floor(s / 60); return (m >= 60 ? Math.floor(m / 60) + ':' + String(m % 60).padStart(2, '0') : m) + ':' + String(s % 60).padStart(2, '0'); };
   const picture = (id, side) => (id ? `/cover/${id}?s=${side}` : '');
-  const remote = (url) => (url ? '/thumb?u=' + encodeURIComponent(url.replace(/=w\d+-h\d+/, '=w320-h320').replace(/=s\d+/, '=s320')) : '');
+  const remote = (url) => (url ? '/thumb?u=' + encodeURIComponent(url.replace(/=w\d+-h\d+/, '=w320-h320').replace(/=s\d+/, '=s320').replace(/-t500x500\./, '-t300x300.')) : '');
 
   // ---- time: the engine reports ten times a second, in between it is counted here ----
 
@@ -106,6 +107,22 @@ const App = (() => {
     }
     return tube;
   }
+  // SoundCloud is one shelf on the same screen as YouTube.
+  let cloud = [], cloudOf = null;
+  const CLOUD = { busy: '↓ качаю…', done: '✓ скачано', preview: 'превью 30 с' };
+  function tracks() {
+    const c = S.soundcloud;
+    if (cloudOf !== c || cloud.id !== S.player.id) {
+      cloudOf = c;
+      cloud = !c.items.length ? [] : [{
+        title: c.title, more: c.more, load: act('scMore'), wide: c.covers ? '' : 'grid-template-columns:minmax(0,1fr);gap:0;padding:0',
+        items: c.items.map(([id, title, sub, img, dur, state], i) => ({ title, sub, img: remote(img) || 'note.svg', on: id === S.player.id, dur: CLOUD[state] || (dur ? clock(dur) : ''), pick: act('scOpen', i) })),
+      }];
+      cloud.id = S.player.id;
+    }
+    return cloud;
+  }
+  const cloudSays = (c) => c.busy && !c.items.length ? 'ищу…' : c.error || (c.items.length ? '' : 'Найди трек или вставь ссылку на трек, плейлист или профиль');
   function radio() {
     if (stationsOf !== S.radio) {
       stationsOf = S.radio;
@@ -154,8 +171,8 @@ const App = (() => {
     const p = S.player, l = S.local, y = S.youtube, s = S.settings, ms = position(), dur = p.dur || 0, k = speed();
     const share = (V.seeking != null ? V.seeking / 10 : dur ? Math.round(ms / dur * 400) / 4 : 0) + '%', live = !!p.live, busy = p.state === 'buffering';
     const text = lyricValues(ms), kind = p.visualizer, place = l.place;
-    const tab = p.tab === 'youtube' ? 1 : p.tab === 'radio' ? 2 : 0;
-    const search = tab === 0 ? l.search : undefined;
+    const tab = Math.max(0, TABS.indexOf(p.tab)), sc = p.tab === 'soundcloud', c = S.soundcloud, covers = !!(sc ? c : y).covers;
+    const search = sc ? c.search : tab === 0 ? l.search : undefined;
     const station = radio().find((x) => x.on), vol = level('vol'), spd = level('speed'), spDeg = Knobs.KINDS.speed.turn(spd);
     return {
       palC: 'p' + Math.max(0, palette), click,
@@ -180,7 +197,7 @@ const App = (() => {
       ...text, lyrB: () => { V.text = false; act('lyrics')(); }, lyrA: p.showLyrics ? 'Убрать текст песни' : 'Показать текст песни',
       main: !V.text, full: V.text, txT: () => { takeBack(); Motion.turn('fade', () => { V.text = !V.text; paint(); }); }, lines: V.text ? sheetLines(text.lineAt) : [],
       // around the lists
-      tabs: keep('tabs', [tab, V.page], () => choice(['Музыка', 'YouTube', 'Радио'], V.page === 'settings' ? -1 : tab, (i) => () => { V.page = 'list'; act('tab', ['local', 'youtube', 'radio'][i])(); render(); })),
+      tabs: keep('tabs', [tab, V.page], () => choice(['Музыка', 'YouTube', 'SoundCloud', 'Радио'], V.page === 'settings' ? -1 : tab, (i) => () => { V.page = 'list'; act('tab', TABS[i])(); render(); })),
       settingsOn: V.page === 'settings', openSettings: show('settings'), openPlayer: show('player'), close: show('list'),
       views: keep('views', l.view, () => choice(['Треки', 'Альбомы', 'Артисты', 'Плейлисты'], l.view, (i) => () => { V.top = 0; V.restore = true; act('view', i)(); })),
       q: search, setQ: (e) => { const q = e.target.value; clearTimeout(typing); typing = setTimeout(() => { V.top = 0; V.restore = true; act('search', q)(); }, 150); },
@@ -190,9 +207,9 @@ const App = (() => {
       up: act('up'), playAll: () => { act('playAll')(); show('player')(); },
       sortL: l.sort, sortT: act('sort'), sortA: l.sortDown ? '↓' : '↑', sortD: act('sortDown'), sortable: l.view === 0 && !place,
       ...visibleRows(), none: !S.rows.length, noneT: l.scanning ? `сканирую папку… ${l.scanned}` : l.search ? 'ничего не найдено' : l.folder ? 'здесь нет треков' : 'выбери папку с музыкой в настройках',
-      // YouTube
-      yt: shelves(), ytT: y.title || '', ytBack: act('ytBack'), ytCan: !!y.back, ytMsg: y.message, ytSign: y.message && !y.signedIn && !/(…|\.\.\.)$/.test(y.message), wave: act('ytWave'), ytHome: y.root,
-      covG: !!y.covers, covL: !y.covers, cov: keep('cov', y.covers, () => choice(['обложки', 'текст'], y.covers ? 0 : 1, (i) => () => { if ((i === 0) !== y.covers) act('streamView')(); })),
+      // YouTube and SoundCloud
+      yt: sc ? tracks() : shelves(), ytT: y.title || '', ytBack: act('ytBack'), ytCan: !sc && !!y.back, ytMsg: sc ? cloudSays(c) : y.message, ytSign: !sc && y.message && !y.signedIn && !/(…|\.\.\.)$/.test(y.message), wave: !sc ? act('ytWave') : c.items.length ? act('scOpen', 0) : null, waveT: sc ? 'Играть всё' : 'Моя волна', waveS: sc ? c.title || 'SoundCloud' : 'бесконечная подборка', hasChips: !sc, ytHome: y.root,
+      covG: covers, covL: !covers, cov: keep('cov', covers, () => choice(['обложки', 'текст'], covers ? 0 : 1, (i) => () => { if ((i === 0) !== covers) act('streamView')(); })),
       chips: keep('chips', [y.section, y.signedIn, y.moods, y.root], () => [
         ...[['home', 'Главная'], ['explore', 'Обзор'], ...(y.signedIn ? [['library', 'Моё'], ['likes', 'Лайки']] : [])].map(([id, label]) => ({ label, on: y.section === id, pick: act('ytSection', id) })),
         ...(y.moods || []).map(([label, on], i) => ({ label, on, pick: act('ytMood', i) }))]),
@@ -218,7 +235,7 @@ const App = (() => {
   function wantedScreen() {
     if (S.settings.picker) return 'folders';
     if (V.page !== 'list') return V.page;
-    if (S.player.tab === 'youtube' || S.player.tab === 'radio') return S.player.tab;
+    if (S.player.tab !== 'local' && TABS.includes(S.player.tab)) return S.player.tab;
     return S.local.place?.kind === 'album' ? 'album' : S.local.view === 1 && !S.local.place ? 'albums' : 'tracks';
   }
 
@@ -249,7 +266,7 @@ const App = (() => {
     }
     V.columns = next === 'albums' ? look.columns || 2 : 1;
     const scope = values();
-    if (!view) { view = View.mount(templates[next], root); watch(); }
+    if (!view) { view = View.mount(templates[next === 'soundcloud' ? 'youtube' : next], root); watch(); }
     view.update(scope);
     fitWords();
     Motion.follow(root, next);

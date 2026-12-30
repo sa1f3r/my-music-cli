@@ -1118,8 +1118,12 @@ impl App {
     /// `D`: downloads the YouTube track that is playing now (from any tab or view); with nothing
     /// from YouTube playing, falls back to the card selected in the YouTube tab.
     pub fn download_selected_yt(&mut self) {
-        // The SoundCloud list saves the row it points at.
-        if self.active_tab == SourceTab::SoundCloud && self.view_mode == PlayerView::Split {
+        // The SoundCloud list saves the row it points at. On the phone the button is in the
+        // player and means the track that plays.
+        if self.active_tab == SourceTab::SoundCloud
+            && self.view_mode == PlayerView::Split
+            && !self.mobile
+        {
             self.sc_download_selected();
             return;
         }
@@ -1140,7 +1144,9 @@ impl App {
                 item
             }
             None => {
-                self.set_status("Сейчас не играет трек с YouTube — нечего скачивать");
+                self.set_status(
+                    "Сейчас не играет трек с YouTube или SoundCloud — нечего скачивать",
+                );
                 return;
             }
         };
@@ -1438,6 +1444,9 @@ impl App {
         *scroll = scroll
             .saturating_add_signed(delta)
             .min(len.saturating_sub(1));
+        if self.active_tab == SourceTab::SoundCloud && self.sc.scroll + 24 >= len {
+            self.sc_load_more();
+        }
     }
 
     pub fn click_active_list_row(&mut self, row: usize) {

@@ -151,6 +151,9 @@ impl Exporter {
             if app.active_tab == SourceTab::YouTube {
                 skin.put("youtube", &youtube(app));
             }
+            if app.active_tab == SourceTab::SoundCloud {
+                skin.put("soundcloud", &soundcloud(app));
+            }
             if app.active_tab == SourceTab::Radio {
                 skin.put("radio", &radio(app));
             }
@@ -352,6 +355,40 @@ fn youtube(app: &App) -> Value {
     })
 }
 
+/// `[id, title, artist, cover, duration ms, state]` per track; the state is "", "busy", "done"
+/// or "preview" (a 30-second cut of a Go+ track).
+fn soundcloud(app: &App) -> Value {
+    let sc = &app.sc;
+    json!({
+        "title": sc.title,
+        "search": sc.search.as_str(),
+        "busy": sc.busy,
+        "error": sc.error,
+        "more": sc.has_more(),
+        "covers": app.config.stream_view == StreamView::Covers,
+        "items": sc.tracks.iter().map(|track| {
+            let id = track.queue_id();
+            let state = if track.preview_only {
+                "preview"
+            } else if app.yt_downloading.contains(&id) {
+                "busy"
+            } else if app.yt_downloaded.contains(&id) {
+                "done"
+            } else {
+                ""
+            };
+            json!([
+                crate::core::queue::ytm_track_id(&id).to_string(),
+                track.title,
+                track.artist,
+                track.artwork,
+                track.duration_ms,
+                state
+            ])
+        }).collect::<Vec<_>>(),
+    })
+}
+
 fn radio(app: &App) -> Value {
     let playing = match app.current_track().map(|track| &track.source) {
         Some(TrackSource::LiveStream { station_uuid, .. }) => station_uuid.as_deref(),
@@ -455,6 +492,7 @@ pub fn command(app: &mut App, text: &str) {
         "tab" => {
             let tab = match string {
                 "youtube" => SourceTab::YouTube,
+                "soundcloud" => SourceTab::SoundCloud,
                 "radio" => SourceTab::Radio,
                 _ => SourceTab::Local,
             };
@@ -495,6 +533,11 @@ pub fn command(app: &mut App, text: &str) {
             "likes" => BrowseTarget::Likes,
             _ => BrowseTarget::Home,
         }),
+        "scOpen" if index < app.sc.tracks.len() => {
+            app.sc.selected = index;
+            app.sc_play_selected();
+        }
+        "scMore" => app.sc_load_more(),
         "streamView" => app.toggle_stream_view(),
 
         "station" if index < app.radio_stations.len() => {
@@ -636,6 +679,38 @@ mod tests {
         assert_eq!(part(&skin, "rows")[0][0], "track", "no \"..\" row");
         command(&mut app, r#"{"do":"up"}"#);
         assert!(app.local.location().is_none());
+    }
+
+    #[test]
+    fn soundcloud_lists_tracks_and_plays_the_tapped_one() {
+        let mut app = app();
+        command(&mut app, r#"{"do":"tab","value":"soundcloud"}"#);
+        assert_eq!(app.active_tab, SourceTab::SoundCloud);
+        app.sc.title = "Поиск: ночь".into();
+        app.sc.tracks = (1..4)
+            .map(|id| crate::core::soundcloud::ScTrack {
+                title: format!("Песня {id}"),
+                artist: "Автор".into(),
+                preview_only: id == 1,
+                ..crate::core::soundcloud::ScTrack::sample(id)
+            })
+            .collect();
+        app.yt_downloaded.insert("sc:3".into());
+        let skin = Mutex::new(Skin::default());
+        Exporter::default().export(&mut app, &skin);
+        assert_eq!(part(&skin, "player")["tab"], "soundcloud");
+        let page = part(&skin, "soundcloud");
+        assert_eq!(page["title"], "Поиск: ночь");
+        assert_eq!(page["items"][1][1], "Песня 2");
+        let states: Vec<_> = (0..3).map(|i| page["items"][i][5].clone()).collect();
+        assert_eq!(states, ["preview", "", "done"]);
+
+        command(&mut app, r#"{"do":"scOpen","value":1}"#);
+        let entry = app.queue.current().unwrap();
+        assert_eq!(page["items"][1][0], entry.track_id.to_string());
+        command(&mut app, r#"{"do":"scOpen","value":99}"#);
+        command(&mut app, r#"{"do":"search","value":"lofi"}"#);
+        assert_eq!(app.sc.search.as_str(), "lofi");
     }
 
     #[test]

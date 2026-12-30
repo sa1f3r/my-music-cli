@@ -52,8 +52,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     match app.active_tab {
         SourceTab::Local => draw_local(frame, app, body),
         SourceTab::YouTube => super::ytm_view::draw(frame, app, body),
-        // Not offered on the phone yet; the desktop list still works if reached.
-        SourceTab::SoundCloud => super::list_pane::draw(frame, app, body),
+        SourceTab::SoundCloud => draw_soundcloud(frame, app, body),
         SourceTab::Radio => draw_radio(frame, app, body),
     }
     draw_mini(frame, app, mini);
@@ -379,21 +378,20 @@ fn draw_plain(frame: &mut Frame, app: &mut App, area: Rect, items: &[(String, Hi
     }
 }
 
-/// Tappable labels spread evenly over a bar; the active one is underlined with an accent.
+/// Tappable labels spread over a bar, the spare room shared equally; the active one is underlined with an accent.
 fn draw_bar(frame: &mut Frame, app: &mut App, area: Rect, items: &[(String, HitAction, bool)]) {
     if items.is_empty() || area.is_empty() {
         return;
     }
-    let count = items.len() as u16;
-    let width = area.width / count;
+    let labels: u16 = items.iter().map(|(label, ..)| cells(label)).sum();
+    let mut spare = area.width.saturating_sub(labels);
+    let mut x = area.x;
     for (i, (label, action, active)) in items.iter().enumerate() {
-        let i = i as u16;
-        let w = if i + 1 == count {
-            area.width - width * i
-        } else {
-            width
-        };
-        let rect = Rect::new(area.x + width * i, area.y, w, area.height);
+        let extra = spare / (items.len() - i) as u16;
+        spare -= extra;
+        let w = (cells(label) + extra).min(area.right().saturating_sub(x));
+        let rect = Rect::new(x, area.y, w, area.height);
+        x += w;
         let style = if *active {
             Style::new().fg(TEXT).add_modifier(Modifier::BOLD)
         } else {
@@ -421,6 +419,7 @@ fn draw_tabs(frame: &mut Frame, app: &mut App, area: Rect) {
     let mut items = [
         (SourceTab::Local, "Музыка"),
         (SourceTab::YouTube, "YouTube"),
+        (SourceTab::SoundCloud, "SoundCloud"),
         (SourceTab::Radio, "Радио"),
     ]
     .map(|(tab, label)| (label.to_owned(), HitAction::Tab(tab), app.active_tab == tab))
@@ -612,6 +611,59 @@ fn draw_local(frame: &mut Frame, app: &mut App, mut area: Rect) {
         })
         .collect();
     app.list_scroll = draw_items(frame, app, area, &items, app.list_scroll);
+}
+
+fn draw_soundcloud(frame: &mut Frame, app: &mut App, mut area: Rect) {
+    let search = take(&mut area, BAR_ROWS);
+    draw_search(frame, app, search, "поиск или ссылка soundcloud");
+    if app.sc.tracks.is_empty() {
+        let msg = if app.sc.busy {
+            "ищу…"
+        } else {
+            app.sc
+                .error
+                .as_deref()
+                .unwrap_or("найди трек или вставь ссылку")
+        };
+        centered(
+            frame,
+            middle(Rect { height: 3, ..area }),
+            msg,
+            Style::new().fg(DIM),
+        );
+        return;
+    }
+    let playing = app.snapshot.track_id;
+    let items: Vec<Item> = app
+        .sc
+        .tracks
+        .iter()
+        .map(|track| {
+            let id = track.queue_id();
+            let active = playing == Some(crate::core::queue::ytm_track_id(&id));
+            Item {
+                mark: if active {
+                    "▶"
+                } else if app.yt_downloading.contains(&id) {
+                    "↓"
+                } else if app.yt_downloaded.contains(&id) {
+                    "✓"
+                } else {
+                    ""
+                },
+                title: track.title.clone(),
+                subtitle: if track.preview_only {
+                    format!("превью 30с · {}", track.artist)
+                } else {
+                    track.artist.clone()
+                },
+                right: track.duration_ms.map(format_time_ms).unwrap_or_default(),
+                active,
+                warn: false,
+            }
+        })
+        .collect();
+    app.sc.scroll = draw_items(frame, app, area, &items, app.sc.scroll);
 }
 
 fn draw_radio(frame: &mut Frame, app: &mut App, mut area: Rect) {
@@ -1197,6 +1249,39 @@ mod tests {
         let (x, y) = (rect.x + rect.width / 2, rect.y + rect.height / 2);
         mouse(app, MouseEventKind::Down(MouseButton::Left), x, y);
         mouse(app, MouseEventKind::Up(MouseButton::Left), x, y);
+    }
+
+    #[test]
+    fn soundcloud_has_a_tab_and_finger_sized_rows() {
+        let (mut app, _commands, _events) = App::for_test(AppConfig::default());
+        app.mobile = true;
+        for width in [40, 54] {
+            app.switch_tab(SourceTab::Local);
+            app.sc.tracks.clear();
+            let mut terminal = Terminal::new(TestBackend::new(width, 48)).unwrap();
+            let screen = draw(&mut terminal, &mut app);
+            for tab in ["Музыка", "YouTube", "SoundCloud", "Радио", "≡ меню"] {
+                assert!(screen.contains(tab), "{tab} at {width}");
+            }
+            tap(&mut app, HitAction::Tab(SourceTab::SoundCloud));
+            assert!(draw(&mut terminal, &mut app).contains("вставь ссылку"));
+            app.sc.tracks = (0..30)
+                .map(|id| crate::core::soundcloud::ScTrack {
+                    title: format!("Трек {id:02}"),
+                    ..crate::core::soundcloud::ScTrack::sample(id)
+                })
+                .collect();
+            let screen = draw(&mut terminal, &mut app);
+            assert!(screen.contains("Трек 00") && screen.contains("Трек 05"));
+            let list = app.hitboxes.target(&HitAction::MobileList).unwrap().rect;
+            mouse(
+                &mut app,
+                MouseEventKind::Down(MouseButton::Left),
+                list.x + 5,
+                list.y + ITEM_ROWS + 1,
+            );
+            assert_eq!(app.sc.selected, 1);
+        }
     }
 
     #[test]

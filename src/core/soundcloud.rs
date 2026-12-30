@@ -36,9 +36,31 @@ pub struct ScTrack {
 }
 
 impl ScTrack {
+    /// The id this track has in the queue and among the downloads.
+    pub fn queue_id(&self) -> String {
+        format!("{ID_PREFIX}{}", self.id)
+    }
+
+    #[cfg(test)]
+    pub fn sample(id: u64) -> Self {
+        Self {
+            id,
+            title: format!("Track {id}"),
+            artist: "Artist".into(),
+            permalink_url: String::new(),
+            duration_ms: Some(215_000),
+            artwork: None,
+            genre: String::new(),
+            year: None,
+            plays: None,
+            quality: "AAC 160k".into(),
+            preview_only: false,
+        }
+    }
+
     pub fn queue_item(&self) -> YtTrackItem {
         YtTrackItem {
-            id: format!("{ID_PREFIX}{}", self.id),
+            id: self.queue_id(),
             title: self.title.clone(),
             artist: self.artist.clone(),
             webpage_url: self.permalink_url.clone(),

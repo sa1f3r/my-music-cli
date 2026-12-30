@@ -286,7 +286,7 @@ class SkinView(context: Context, private val onBars: (Int, Int) -> Unit) : WebVi
         /** Not zero: a fully transparent view is never drawn, and the page would wait for that. */
         private const val HIDDEN = 0.01f
         private const val ORIGIN = "https://appassets.androidplatform.net"
-        private val THUMBS = listOf("ytimg.com", "googleusercontent.com", "ggpht.com")
+        private val THUMBS = listOf("ytimg.com", "googleusercontent.com", "ggpht.com", "sndcdn.com")
 
         /** The page needs Chrome 99 or newer inside the phone's WebView. */
         private const val CHROME = 99

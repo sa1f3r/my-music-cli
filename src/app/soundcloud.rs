@@ -152,7 +152,14 @@ impl App {
     }
 
     fn sc_load_more_if_near_end(&mut self) {
-        if self.sc.busy || self.sc.selected + PREFETCH_ROWS < self.sc.tracks.len() {
+        if self.sc.selected + PREFETCH_ROWS >= self.sc.tracks.len() {
+            self.sc_load_more();
+        }
+    }
+
+    /// The next page of the list, if there is one and nothing is loading.
+    pub fn sc_load_more(&mut self) {
+        if self.sc.busy {
             return;
         }
         if let Some(next) = self.sc.next.clone() {
