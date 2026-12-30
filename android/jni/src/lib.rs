@@ -232,7 +232,7 @@ pub unsafe extern "system" fn Java_dev_sa1f3r_music_Native_frame(
     frame.seq as jlong
 }
 
-/// "title\u{1}artist\u{1}playing(0/1)\u{1}position_ms\u{1}duration_ms", or null when idle.
+/// "title\u{1}artist\u{1}playing(0/1)\u{1}position_ms\u{1}duration_ms\u{1}loading(0/1)", or null when idle.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_dev_sa1f3r_music_Native_nowPlaying(
     env: *mut JNIEnv,
@@ -243,12 +243,13 @@ pub unsafe extern "system" fn Java_dev_sa1f3r_music_Native_nowPlaying(
         let n = e.now_playing();
         if !n.title.is_empty() {
             text = Some(format!(
-                "{}\u{1}{}\u{1}{}\u{1}{}\u{1}{}",
+                "{}\u{1}{}\u{1}{}\u{1}{}\u{1}{}\u{1}{}",
                 n.title,
                 n.artist,
                 u8::from(n.playing),
                 n.position_ms,
-                n.duration_ms
+                n.duration_ms,
+                u8::from(n.loading)
             ));
         }
     });

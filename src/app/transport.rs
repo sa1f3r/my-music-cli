@@ -27,7 +27,8 @@ pub(super) struct Transport {
     prefetch: Option<ResolveKey>,
     prefetched: Option<(ResolveKey, ResolvedSource, Instant)>,
     primed: Option<QueueTransition>,
-    retried: bool,
+    /// The source of this track was asked for again at this moment.
+    retried: Option<Instant>,
     pending_seek: Option<RequestId>,
 }
 
@@ -89,6 +90,30 @@ impl App {
         self.open_current(None);
     }
 
+    /// Paused from outside before the track has started: it opens, but waits.
+    pub(super) fn hold_opening(&mut self) {
+        if let Some((_, intent)) = &mut self.transport.resolving {
+            intent.autoplay = false;
+        }
+        if self.snapshot.state == TransportState::Buffering {
+            let _ = self.audio.cmd_tx.send(AudioCommand::SetPaused(true));
+        }
+    }
+
+    pub(super) fn release_opening(&mut self) {
+        if let Some((_, intent)) = &mut self.transport.resolving {
+            intent.autoplay = true;
+        }
+    }
+
+    /// A track is on its way and will start by itself.
+    pub(crate) fn opening(&self) -> bool {
+        self.transport
+            .resolving
+            .is_some_and(|(_, intent)| intent.autoplay)
+            || self.snapshot.state == TransportState::Buffering
+    }
+
     fn send_prime(&self, playable: Option<Playable>, transition: Option<QueueTransition>) {
         let _ = self.audio.cmd_tx.send(AudioCommand::PrimeNext {
             playable,
@@ -115,7 +140,11 @@ impl App {
         self.pending_stream_meta = None;
         let intent = OpenIntent {
             autoplay: true,
-            resume_ms: None,
+            resume_ms: self
+                .resume_point
+                .take()
+                .filter(|(id, _)| *id == entry.id)
+                .map(|(_, position)| position),
         };
         match &entry.source {
             QueueSource::Local => {
@@ -153,7 +182,7 @@ impl App {
         let QueueSource::Ytm(item) = &entry.source else {
             return;
         };
-        let force_refresh = self.transport.retried;
+        let force_refresh = self.transport.retried.is_some();
         if !force_refresh {
             if self.ytm.account.session.cookies().is_none()
                 && let Some(resolved) = cached_resolved(&item.id)
@@ -319,7 +348,9 @@ impl App {
     }
 
     pub(super) fn play_or_restart_queue(&mut self) {
-        if self.transport.resolving.is_some() {
+        if let Some((_, intent)) = &mut self.transport.resolving {
+            // Held by a call meanwhile: play it after all.
+            intent.autoplay = true;
             return;
         }
         if self.queue.current().is_some() {
@@ -333,6 +364,8 @@ impl App {
 
     pub(super) fn handle_opened(&mut self, request_id: RequestId) {
         if self.current_audio_request(request_id) {
+            // It plays: the place where it broke off is of no use any more.
+            self.resume_point = None;
             if let Some(meta) = self.pending_stream_meta.take() {
                 self.stream_now_playing = Some(meta);
             }
@@ -346,6 +379,7 @@ impl App {
         track_id: TrackId,
         position_ms: u64,
         autoplay: bool,
+        network: bool,
     ) {
         if !self.current_audio_request(request_id) {
             return;
@@ -365,13 +399,24 @@ impl App {
         if let QueueSource::Ytm(item) = &entry.source {
             invalidate_resolved(&item.id);
         }
-        if self.transport.retried {
+        // «Играть» after a failure goes on from here, not from the beginning.
+        self.resume_point = Some((entry.id, position_ms));
+        let lately = |at: Instant| at.elapsed() < Duration::from_secs(60);
+        if self.transport.retried.is_some_and(lately) {
             self.transport.active_open = None;
-            self.playback_error(EXPIRED_URL);
+            self.playback_error(if network {
+                "Связь пропала. Нажми «Играть», когда она вернётся"
+            } else {
+                EXPIRED_URL
+            });
             return;
         }
-        self.transport.retried = true;
-        self.set_status("Обновляю ссылку на аудио…");
+        self.transport.retried = Some(Instant::now());
+        self.set_status(if network {
+            "Связь прервалась, продолжаю с того же места…"
+        } else {
+            "Обновляю ссылку на аудио…"
+        });
         self.resolve_current(
             &entry,
             OpenIntent {
@@ -1054,6 +1099,146 @@ mod tests {
                 .iter()
                 .any(|request| request.starts_with("GET /audio?fresh "))
         );
+    }
+
+    #[test]
+    fn a_queue_plays_through_without_a_hole_at_the_seams() {
+        // A second and a half each; then a track shorter than what is decoded ahead.
+        assert!(play_queue([280, 280, 280]) < 8, "silence inside the queue");
+        play_queue([280, 60, 280]);
+        play_queue([60, 60, 60]);
+    }
+
+    /// Plays three tracks of so many blocks on a device that takes them in real time. All of
+    /// their sound must be heard, in order; returns how many blocks of silence were between.
+    fn play_queue(lengths: [usize; 3]) -> usize {
+        let fixture = TestLibrary::new();
+        let tracks: Vec<_> = ["one.wav", "two.wav", "three.wav"]
+            .into_iter()
+            .zip(lengths)
+            .map(|(name, blocks)| {
+                let track = fixture.track(name);
+                let mut wav = wave_fixture();
+                let size = (blocks * crate::core::audio::BLOCK_FRAMES * 2) as u32;
+                wav[4..8].copy_from_slice(&(36 + size).to_le_bytes());
+                wav[40..44].copy_from_slice(&size.to_le_bytes());
+                wav.resize(44 + size as usize, 0);
+                fixture.file(name, &wav);
+                track
+            })
+            .collect();
+        let (mut app, _, _) = App::for_test(AppConfig::default());
+        let (audio, mut pull) = AudioEngine::for_stream_test_with(96);
+        app.audio = audio;
+        for track in &tracks {
+            app.tracks_by_id.insert(track.id, track.clone());
+        }
+        app.start_local_queue(tracks.iter().map(|t| t.id).collect(), 0, true);
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let (mut heard, mut places, mut dry) = (Vec::<(TrackId, usize)>::new(), Vec::new(), 0);
+        loop {
+            app.tick(0.0);
+            if let Some(place) = app.queue.position()
+                && places.last() != Some(&place)
+            {
+                places.push(place);
+            }
+            let mut over = false;
+            // A phone's device takes a few blocks at once.
+            for _ in 0..4 {
+                match pull() {
+                    Some(block) if block.is_track_end => over = heard.len() == 3,
+                    Some(block) => match heard.last_mut() {
+                        Some((id, count)) if *id == block.track_id => *count += 1,
+                        _ => heard.push((block.track_id, 1)),
+                    },
+                    None if !heard.is_empty() && !over => dry += 1,
+                    None => {}
+                }
+            }
+            if over {
+                break;
+            }
+            assert!(Instant::now() < deadline, "stuck: {heard:?} {places:?}");
+            std::thread::sleep(Duration::from_millis(21));
+        }
+        let whole: Vec<_> = tracks.iter().map(|t| t.id).zip(lengths).collect();
+        assert_eq!(heard, whole);
+        assert_eq!(places, [0, 1, 2]);
+        dry
+    }
+
+    #[test]
+    fn a_call_during_loading_keeps_the_track_quiet() {
+        let (mut app, commands, _) = App::for_test(AppConfig::default());
+        let (requested, _) = workers(&mut app);
+        app.start_queue(vec![ytm("SampleID001")], 0, true, None, false);
+        let request = requested.try_recv().unwrap();
+        app.set_playing(false);
+        app.handle_resolve(resolved(request, "http://127.0.0.1:9/audio"));
+        let autoplay = commands.try_iter().find_map(|command| match command {
+            AudioCommand::Open { autoplay, .. } => Some(autoplay),
+            _ => None,
+        });
+        assert_eq!(autoplay, Some(false));
+    }
+
+    #[test]
+    fn a_pause_also_holds_the_next_track_that_is_still_loading() {
+        let (mut app, _commands, _) = App::for_test(AppConfig::default());
+        let (_requested, _) = workers(&mut app);
+        app.start_queue(vec![ytm("SampleID001")], 0, true, None, false);
+        // The track before it is still heard.
+        app.snapshot.state = TransportState::Playing;
+        app.set_playing(false);
+        assert!(!app.transport.resolving.unwrap().1.autoplay);
+        assert!(!app.opening());
+        app.snapshot.state = TransportState::Stopped;
+        app.set_playing(true);
+        assert!(app.opening());
+    }
+
+    #[test]
+    fn play_after_a_lost_connection_goes_on_from_the_same_place() {
+        let (mut app, commands, _) = App::for_test(AppConfig::default());
+        let (requested, _) = workers(&mut app);
+        app.start_queue(vec![ytm("SampleID001")], 0, true, None, false);
+        let track = app.queue.current().unwrap().track_id;
+        let last_open = || {
+            commands
+                .try_iter()
+                .filter_map(|command| match command {
+                    AudioCommand::Open {
+                        request_id,
+                        resume_ms,
+                        ..
+                    } => Some((request_id, resume_ms)),
+                    _ => None,
+                })
+                .last()
+                .unwrap()
+        };
+        app.handle_resolve(resolved(
+            requested.try_recv().unwrap(),
+            "http://127.0.0.1:9/audio",
+        ));
+        let (first, _) = last_open();
+        app.handle_expired(first, track, 61_000, true, true);
+        app.handle_resolve(resolved(
+            requested.try_recv().unwrap(),
+            "http://127.0.0.1:9/audio",
+        ));
+        let (second, resume) = last_open();
+        assert_eq!(resume, Some(61_000));
+        // Still no network: this time it stops and says so.
+        app.handle_expired(second, track, 62_000, true, true);
+        assert!(app.ytm.playback_error.as_ref().unwrap().contains("Связь"));
+        app.play_or_restart_queue();
+        app.handle_resolve(resolved(
+            requested.try_recv().unwrap(),
+            "http://127.0.0.1:9/audio",
+        ));
+        assert_eq!(last_open().1, Some(62_000));
     }
 
     #[test]

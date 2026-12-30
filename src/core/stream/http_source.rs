@@ -1,12 +1,14 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::Mutex;
+use std::thread::JoinHandle;
 use std::time::Duration;
 use symphonia::core::io::MediaSource;
 
 const PAGE_SIZE: usize = 256 * 1024;
 const MAX_CACHED_PAGES: usize = 96;
 pub const EXPIRED_URL: &str = "Срок действия ссылки на аудио истёк";
+pub const NETWORK_ERROR: &str = "Ошибка HTTP-потока";
 
 pub struct RangeMediaSource {
     agent: ureq::Agent,
@@ -17,6 +19,9 @@ pub struct RangeMediaSource {
     pos: u64,
     cache: HashMap<u64, Vec<u8>>,
     lru: VecDeque<u64>,
+    /// The page after the one being read, on its way in a thread of its own: the audio thread
+    /// reads here, and a request of its own would eat up the decoded sound.
+    ahead: Option<(u64, JoinHandle<io::Result<Vec<u8>>>)>,
 }
 
 impl RangeMediaSource {
@@ -37,9 +42,10 @@ impl RangeMediaSource {
             pos: 0,
             cache: HashMap::new(),
             lru: VecDeque::new(),
+            ahead: None,
         };
         let end = PAGE_SIZE as u64 - 1;
-        let mut response = source.request(0, end)?;
+        let mut response = request(&source.agent, &source.url, &source.headers, 0, end)?;
         if response.status().as_u16() == 200 {
             source.total_len = response
                 .headers()
@@ -55,25 +61,6 @@ impl RangeMediaSource {
         Ok(source)
     }
 
-    fn request(&self, start: u64, end: u64) -> io::Result<ureq::http::Response<ureq::Body>> {
-        let mut req = self
-            .agent
-            .get(&self.url)
-            .header("Accept-Encoding", "identity")
-            .header("Range", &format!("bytes={start}-{end}"));
-        for (key, value) in &self.headers {
-            if !key.eq_ignore_ascii_case("accept-encoding") && !key.eq_ignore_ascii_case("range") {
-                req = req.header(key.as_str(), value.as_str());
-            }
-        }
-        req.call().map_err(|error| match error {
-            ureq::Error::StatusCode(403 | 410) => {
-                io::Error::new(io::ErrorKind::PermissionDenied, EXPIRED_URL)
-            }
-            _ => io::Error::other(format!("Ошибка HTTP-потока: {error}")),
-        })
-    }
-
     fn insert_page(&mut self, index: u64, data: Vec<u8>) {
         if self.lru.len() == MAX_CACHED_PAGES
             && let Some(old) = self.lru.pop_front()
@@ -86,19 +73,122 @@ impl RangeMediaSource {
 
     fn fetch_page(&mut self, index: u64) -> io::Result<&[u8]> {
         if self.lru.back() == Some(&index) {
+            self.look_ahead(index + 1);
             return Ok(&self.cache[&index]);
         }
         if let Some(position) = self.lru.iter().position(|&page| page == index) {
             self.lru.remove(position);
             self.lru.push_back(index);
         } else {
-            let start = index * PAGE_SIZE as u64;
-            let end = start.saturating_add(PAGE_SIZE as u64 - 1);
-            let mut response = self.request(start, end.min(self.total_len.unwrap() - 1))?;
-            let (_, data) = read_range(&mut response, start, end, self.total_len)?;
+            // A page that has failed on its way here is asked for just once more: this thread also
+            // has to hear Pause and Next.
+            let mut tries = &RETRIES[..];
+            let ready = match self.ahead.take() {
+                Some((page, worker)) if page == index => {
+                    let page = worker.join().ok().and_then(std::result::Result::ok);
+                    if page.is_none() {
+                        tries = &[];
+                    }
+                    page
+                }
+                other => {
+                    self.ahead = other;
+                    None
+                }
+            };
+            let data = match ready {
+                Some(data) => data,
+                None => load_page(
+                    &self.agent,
+                    &self.url,
+                    &self.headers,
+                    index,
+                    self.total_len.unwrap(),
+                    tries,
+                )?,
+            };
             self.insert_page(index, data);
         }
+        self.look_ahead(index + 1);
         Ok(&self.cache[&index])
+    }
+
+    fn look_ahead(&mut self, index: u64) {
+        let total = self.total_len.unwrap_or(0);
+        if index * PAGE_SIZE as u64 >= total
+            || self.cache.contains_key(&index)
+            || self.ahead.as_ref().is_some_and(|(page, _)| *page == index)
+        {
+            return;
+        }
+        let (agent, url, headers) = (self.agent.clone(), self.url.clone(), self.headers.clone());
+        self.ahead = std::thread::Builder::new()
+            .name("read-ahead".into())
+            .spawn(move || load_page(&agent, &url, &headers, index, total, &RETRIES))
+            .ok()
+            .map(|worker| (index, worker));
+    }
+}
+
+fn request(
+    agent: &ureq::Agent,
+    url: &str,
+    headers: &[(String, String)],
+    start: u64,
+    end: u64,
+) -> io::Result<ureq::http::Response<ureq::Body>> {
+    let mut req = agent
+        .get(url)
+        .header("Accept-Encoding", "identity")
+        .header("Range", &format!("bytes={start}-{end}"));
+    for (key, value) in headers {
+        if !key.eq_ignore_ascii_case("accept-encoding") && !key.eq_ignore_ascii_case("range") {
+            req = req.header(key.as_str(), value.as_str());
+        }
+    }
+    req.call().map_err(|error| match error {
+        ureq::Error::StatusCode(403 | 410) => {
+            io::Error::new(io::ErrorKind::PermissionDenied, EXPIRED_URL)
+        }
+        _ => io::Error::other(format!("{NETWORK_ERROR}: {error}")),
+    })
+}
+
+/// Pauses before the tries that follow a lost connection, in milliseconds.
+const RETRIES: [u64; 2] = [300, 1500];
+
+/// One page. A lost connection (a phone going from Wi-Fi to mobile) is tried again after `pauses`.
+fn load_page(
+    agent: &ureq::Agent,
+    url: &str,
+    headers: &[(String, String)],
+    index: u64,
+    total: u64,
+    pauses: &[u64],
+) -> io::Result<Vec<u8>> {
+    let start = index * PAGE_SIZE as u64;
+    let end = start.saturating_add(PAGE_SIZE as u64 - 1);
+    let mut pauses = pauses.iter().copied();
+    loop {
+        let page = request(agent, url, headers, start, end.min(total - 1))
+            .and_then(|mut response| read_range(&mut response, start, end, Some(total)));
+        match page {
+            Ok((_, data)) => return Ok(data),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidData
+                ) =>
+            {
+                return Err(error);
+            }
+            Err(error) => match pauses.next() {
+                Some(pause) => std::thread::sleep(Duration::from_millis(pause)),
+                None => {
+                    return Err(io::Error::other(format!("{NETWORK_ERROR}: {error}")));
+                }
+            },
+        }
     }
 }
 
@@ -385,6 +475,34 @@ pub(crate) mod tests {
             source.read(&mut bytes).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn the_next_page_is_read_ahead_and_a_lost_connection_is_tried_again() {
+        let data = vec![9; PAGE_SIZE * 3];
+        let failures = Arc::new(AtomicBool::new(true));
+        let broken = failures.clone();
+        let server = Server::start(move |request| {
+            // The first request for the third page breaks off.
+            if range(request).0 == 2 * PAGE_SIZE && broken.swap(false, Ordering::AcqRel) {
+                return Vec::new();
+            }
+            ranged_response(&data, request)
+        });
+        let mut source = RangeMediaSource::open(server.url.clone(), Vec::new()).unwrap();
+        let mut page = vec![0; PAGE_SIZE];
+        source.read_exact(&mut page).unwrap();
+        // Nobody has read the second page yet, but it is on its way.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while server.requests().len() < 2 {
+            assert!(std::time::Instant::now() < deadline, "no read-ahead");
+            thread::sleep(Duration::from_millis(2));
+        }
+        source.read_exact(&mut page).unwrap();
+        source.read_exact(&mut page).unwrap();
+        assert_eq!(page[PAGE_SIZE - 1], 9);
+        assert!(!failures.load(Ordering::Acquire));
+        assert_eq!(server.requests().len(), 4);
     }
 
     #[test]

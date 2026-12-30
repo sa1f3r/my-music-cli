@@ -97,6 +97,8 @@ class LoginActivity : Activity() {
         val file = File(noBackupFilesDir, "youtube-cookies.txt")
         file.writeText(text)
         Native.signIn(file.absolutePath)
+        // The player has its copy; nothing of the account stays in the web view.
+        CookieManager.getInstance().removeAllCookies(null)
         finish()
     }
 

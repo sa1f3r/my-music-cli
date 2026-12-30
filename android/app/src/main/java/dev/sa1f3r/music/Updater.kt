@@ -83,6 +83,10 @@ object Updater {
 
     fun onResume(activity: Activity) {
         screen = WeakReference(activity)
+        if (installing && confirmation == null && activity.packageManager.packageInstaller.mySessions.none { it.isActive }) {
+            // Android's window has gone without an answer.
+            installing = false
+        }
         if (confirmation != null) {
             if (Native.playing()?.playing != true) confirm(activity)
             return

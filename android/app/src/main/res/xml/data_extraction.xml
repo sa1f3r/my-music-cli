@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <cloud-backup>
+        <include domain="sharedpref" path="." />
+        <include domain="file" path="term-player" />
+        <!-- The YouTube session: a copy of it is a copy of the account. -->
+        <exclude domain="file" path="term-player/ytm-session" />
+    </cloud-backup>
+    <device-transfer>
+        <include domain="sharedpref" path="." />
+        <include domain="file" path="term-player" />
+        <!-- The YouTube session: a copy of it is a copy of the account. -->
+        <exclude domain="file" path="term-player/ytm-session" />
+    </device-transfer>
+</data-extraction-rules>

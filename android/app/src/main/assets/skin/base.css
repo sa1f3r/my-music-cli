@@ -36,6 +36,29 @@ h1.el{margin-right:10px}
 .chips{display:flex;gap:8px;overflow-x:auto;flex:none}
 .chips>*{flex:none}
 .toast{position:absolute;left:16px;right:16px;bottom:104px;z-index:9;padding:11px 14px;border-radius:8px;background:#14181bee;color:#fff;font:500 15px/1.3 "Roboto Condensed",sans-serif;text-align:center;pointer-events:none}
+/* Knobs (knob.js): a ring with the value, the knob itself, its number, which also resets it */
+.kr{display:flex;align-items:center;gap:8px;min-width:0}
+/* The finger may take a knob a little outside its edge */
+.kn::after{content:'';position:absolute;inset:-7px;border-radius:50%}
+[data-sl]{touch-action:none;cursor:grab}[data-sl] i,[data-sl] b{transition:left .1s,width .1s}
+.kn{position:relative;width:60px;height:60px;flex:none;touch-action:none;cursor:grab}
+.kn svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible}
+.kn path{fill:none;stroke-width:4;stroke-linecap:butt}
+.kn i{position:absolute;inset:8px;border-radius:50%;transition:transform .2s cubic-bezier(.3,.9,.3,1)}
+.kn i::after{content:'';position:absolute;left:calc(50% - 2px);top:4px;width:4px;height:13px;border-radius:2px}
+.kn.held i{transition-duration:.07s;filter:brightness(1.08)}
+.rd{min-width:58px;min-height:48px;line-height:1.1;text-align:left;white-space:nowrap}
+.kr .rd small{display:block;font-size:.8em;opacity:.8;color:inherit}.rd[data-off=true] b{color:var(--hot)}.rd b{display:flex;align-items:center;gap:4px;font-size:1.12em;font-weight:700}
+.rd .ic{visibility:hidden}.rd[data-off=true] .ic{visibility:visible}
+.il{display:flex;align-items:center;justify-content:center;gap:6px;min-width:0}.ic{flex:none;display:block}
+#hud{position:absolute;z-index:8;transform:translate(-50%,-50%) scale(.92);width:176px;padding:10px 16px 14px;text-align:center;pointer-events:none;opacity:0;visibility:hidden;transition:opacity .14s,transform .14s,visibility 0s .14s;display:block;flex:none}
+#hud.on{opacity:1;visibility:visible;transform:translate(-50%,-50%);transition:opacity .1s,transform .14s}
+#hud small{display:block;font-size:17px;line-height:1.1;opacity:.85}#hud b{display:block;font-size:44px;line-height:1.1;font-weight:700;font-variant-numeric:tabular-nums}
+#hud span{display:block;height:4px;margin-top:6px;background:#8885;border-radius:2px;overflow:hidden}#hud span i{display:block;height:100%;background:currentColor}
+/* the words of a song never leave their panel (app.js, fitWords) */
+[data-p]{overflow:hidden}
+.ly strong{white-space:normal;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow-wrap:anywhere}
+.ly.t1 .dim:first-child{display:none}.ly.t2 .dim{display:none}.ly.t3 strong{display:block;white-space:nowrap}.ly.t3 .w{white-space:pre}
 /* Motion (motion.js): the plate of the chosen button slides under the letters */
 .nav,.vw,.seg,.slide,.chips{position:relative;isolation:isolate}
 .nav>button,.vw>button,.seg>button,.slide>button{transition:color .2s}
@@ -64,6 +87,7 @@ button:active{scale:.96}
 @keyframes vz{50%{transform:scaleY(.25)}}
 @keyframes spin{to{transform:rotate(360deg)}}
 /* The small disc in a list: smooth enough at this size, and the screen is not redrawn 120 times a second. */
+#screen{position:relative}
 #screen .spn{animation-duration:8s;animation-timing-function:steps(120)}
 [data-on=false] *{animation-play-state:paused!important}
 @media (prefers-reduced-motion:reduce){*{animation:none!important}}

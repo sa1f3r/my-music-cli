@@ -97,12 +97,12 @@ object Native {
         initialized = true
     }
 
-    data class Playing(val title: String, val artist: String, val playing: Boolean, val positionMs: Long, val durationMs: Long)
+    data class Playing(val title: String, val artist: String, val playing: Boolean, val positionMs: Long, val durationMs: Long, val loading: Boolean)
 
     fun playing(): Playing? {
         val raw = nowPlaying() ?: return null
         val p = raw.split('\u0001')
-        if (p.size < 5) return null
-        return Playing(p[0], p[1], p[2] == "1", p[3].toLongOrNull() ?: 0, p[4].toLongOrNull() ?: 0)
+        if (p.size < 6) return null
+        return Playing(p[0], p[1], p[2] == "1", p[3].toLongOrNull() ?: 0, p[4].toLongOrNull() ?: 0, p[5] == "1")
     }
 }

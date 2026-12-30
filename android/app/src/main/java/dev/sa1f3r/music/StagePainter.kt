@@ -1,5 +1,6 @@
 package dev.sa1f3r.music
 
+import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.graphics.BitmapShader
 import android.graphics.Canvas
@@ -13,8 +14,11 @@ import android.graphics.PorterDuff
 import android.graphics.RadialGradient
 import android.graphics.Rect
 import android.graphics.RectF
+import android.graphics.RenderNode
 import android.graphics.Shader
 import android.graphics.Typeface
+import android.os.Build
+import androidx.annotation.RequiresApi
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.ceil
@@ -49,8 +53,16 @@ class StagePainter {
     var angle = .3f
     var speed = 0f
     private val bands = FloatArray(32)
-    private var scopes = Array(3) { FloatArray(256) }
-    private var pairs = Array(3) { FloatArray(1024) }
+
+    /**
+     * The last waveforms, the newest first, and when they came: old ones fade like the phosphor of
+     * a tube (src/ui/scope.rs). A new one is taken thirty times a second, as in the terminal; more
+     * often the line only shakes, while the fading itself is drawn with every frame.
+     */
+    private val scopes = Array(TRAIL) { FloatArray(256) }
+    private val pairs = Array(TRAIL) { FloatArray(1024) }
+    private val born = FloatArray(TRAIL) { -9f }
+    private var clock = 0f
 
     private var tex = blank()
     /** The cover for the small pictures: shrunk evenly beforehand, or it would flicker. */
@@ -78,8 +90,17 @@ class StagePainter {
     fun sound(data: String) {
         if (data.length < 1312) return
         for (i in 0 until 32) bands[i] = data[i].code / 255f
-        scopes = arrayOf(scopes[2], scopes[0], scopes[1])
-        pairs = arrayOf(pairs[2], pairs[0], pairs[1])
+        if (clock - born[0] < .03f) return
+        val scope = scopes[TRAIL - 1]
+        val pair = pairs[TRAIL - 1]
+        for (i in TRAIL - 1 downTo 1) {
+            scopes[i] = scopes[i - 1]
+            pairs[i] = pairs[i - 1]
+            born[i] = born[i - 1]
+        }
+        scopes[0] = scope
+        pairs[0] = pair
+        born[0] = clock
         for (i in 0 until 256) scopes[0][i] = data[32 + i].code / 127.5f - 1
         for (i in 0 until 1024) pairs[0][i] = data[288 + i].code / 127.5f - 1
     }
@@ -88,6 +109,7 @@ class StagePainter {
 
     /** Same speed and easing as the terminal player (src/core/art.rs). */
     fun turn(dt: Float, playing: Boolean) {
+        clock += dt
         speed += ((if (playing) .95f else 0f) - speed) * (1 - exp(-dt / .32f))
         angle += speed * dt
     }
@@ -155,6 +177,80 @@ class StagePainter {
     }
 
     private fun band(i: Int) = bands[i and 31]
+    /** How bright a waveform of the trail still is; [life] seconds bring it to a third. */
+    private fun glow(lag: Int, life: Float) = if (lag == 0) 1f else .6f * exp(-(clock - born[lag]) / life)
+
+    /** Pixels of the screen in one unit of the page. */
+    var scale = 1f
+
+    /**
+     * The waveform of this moment over the fading ones before it. Signs and big pixels keep their own
+     * light (see [trace]). Smooth lines are costly to draw, so each is drawn once, into a sheet of its
+     * own, and afterwards the graphics chip only shows the sheet fainter and fainter.
+     */
+    private fun waves(q: Canvas, life: Float, draw: (Canvas, Int, Float) -> Unit) {
+        if (glyph != 2) return draw(q, 0, 1f)
+        if (Build.VERSION.SDK_INT < 29 || !q.isHardwareAccelerated) {
+            for (lag in TRAIL - 1 downTo 0) glow(lag, life).let { if (it >= .05f) draw(q, lag, it) }
+            return
+        }
+        sheets.show(q, life, draw)
+    }
+
+    private val sheets by lazy { makeSheets() }
+
+    @SuppressLint("NewApi") // [waves] asks for the version first.
+    private fun makeSheets() = Sheets()
+
+    @RequiresApi(29)
+    private inner class Sheets {
+        private val nodes = Array(TRAIL) { RenderNode("wave").apply { setUseCompositingLayer(true, null) } }
+        private val at = FloatArray(TRAIL) { -9f }
+        private var kind = ""
+
+        fun show(q: Canvas, life: Float, draw: (Canvas, Int, Float) -> Unit) {
+            val w = (space.first * scale).toInt()
+            val h = (space.second * scale).toInt()
+            val now = "$visualizer $w $h ${look.line} ${look.around} $cover"
+            if (kind != now) {
+                kind = now
+                at.fill(-9f)
+            }
+            // A returned surface may have dropped the sheets.
+            val newest = at.indices.maxBy { at[it] }
+            if (at[newest] < born[0] || !nodes[newest].hasDisplayList()) {
+                val oldest = at.indices.minBy { at[it] }
+                at[oldest] = born[0]
+                val node = nodes[oldest]
+                node.setPosition(0, 0, w, h)
+                val c = node.beginRecording(w, h)
+                c.scale(scale, scale)
+                c.translate(offset.first, offset.second)
+                draw(c, 0, 1f)
+                node.endRecording()
+            }
+            q.save()
+            q.translate(-offset.first, -offset.second)
+            q.scale(1 / scale, 1 / scale)
+            for (i in at.indices.sortedBy { at[it] }) {
+                val light = if (at[i] == born[0]) 1f else .6f * exp(-(clock - at[i]) / life)
+                if (light < .07f) {
+                    // Its memory on the graphics chip goes with it.
+                    nodes[i].discardDisplayList()
+                    continue
+                }
+                if (!nodes[i].hasDisplayList()) continue
+                nodes[i].alpha = light
+                q.drawRenderNode(nodes[i])
+            }
+            q.restore()
+        }
+    }
+
+    /** Size of the picture being drawn, and where its zero is now, for [Sheets]. */
+    private var space = 1f to 1f
+    private var offset = 0f to 0f
+
     private fun wave(p: Float, lag: Int = 0) = scopes[lag][(p * 255).roundToInt().coerceIn(0, 255)]
 
     private fun blend(p: Float): Int {
@@ -176,6 +272,8 @@ class StagePainter {
     // ---- the cover with the visualizer around it ----
 
     fun drawStage(g: Canvas, w: Float, h: Float) {
+        space = w to h
+        offset = 0f to 0f
         val ring = visualizer == 3
         val rays = visualizer == 1
         val disc = cover == 0
@@ -197,7 +295,7 @@ class StagePainter {
     }
 
     private fun ring(q: Canvas, cx: Float, cy: Float, a: Float, wide: Boolean) {
-        for (lag in intArrayOf(1, 0)) {
+        waves(q, .08f) { c, lag, light ->
             path.rewind()
             for (i in 0..240) {
                 // Both halves mirror each other, so the loop has no seam.
@@ -209,8 +307,8 @@ class StagePainter {
                 if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
             }
             path.close()
-            stroke.strokeWidth = if (lag == 1) 2f else 3f
-            q.drawPath(path, ink(stroke, look.around, if (lag == 1) .35f else 1f))
+            stroke.strokeWidth = if (lag > 0) 2f else 3f
+            c.drawPath(path, ink(stroke, look.around, light))
         }
     }
 
@@ -258,6 +356,8 @@ class StagePainter {
     // ---- the visualizer under the cover ----
 
     fun drawStrip(g: Canvas, w: Float, h: Float) {
+        space = w to h
+        offset = if (visualizer == 4) w / 2 to h / 2 else 0f to 0f
         if (visualizer == 0 && glyph == 0) {
             barsOfText(g, w, h)
             return
@@ -337,7 +437,7 @@ class StagePainter {
             var x = w / 2 % cell
             while (x < w) { snap(x).let { q.drawRect(it, 0f, it + thin, h, fill) }; x += cell }
         }
-        for ((lag, alpha) in LINES) {
+        waves(q, .09f) { c, lag, light ->
             path.rewind()
             for (i in 0..200) {
                 val x = i / 200f * w
@@ -345,7 +445,7 @@ class StagePainter {
                 if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
             }
             stroke.strokeWidth = if (look.dots || glyph == 1) 3.5f else 2.5f
-            q.drawPath(path, ink(stroke, look.line, alpha))
+            c.drawPath(path, ink(stroke, look.line, light))
         }
     }
 
@@ -359,7 +459,7 @@ class StagePainter {
             while (d <= r) { q.drawRect(d, 0f, d + 3, 3f, fill); q.drawRect(0f, d, 3f, d + 3, fill); d += 12 }
         } else {
             stroke.strokeWidth = if (glyph == 1) 3f else 1f
-            ink(stroke, look.line, .35f)
+            ink(stroke, look.line, if (glyph == 1) .24f else .35f)
             // On big pixels the frame runs through their middles.
             val e = if (glyph == 1) floor(r / 3) * 3 - 1.5f else r
             q.drawRect(-e, -e, e, e, stroke)
@@ -367,20 +467,18 @@ class StagePainter {
         }
         if (glyph == 1) {
             // Lines this thick would fuse into a blot: every sample is a pixel of its own.
-            for (lag in 2 downTo 0) {
-                val xy = pairs[lag]
-                ink(fill, look.line, if (lag == 0) 1f else .4f)
-                for (i in 0 until 1024 step 4) {
-                    val x = floor((w / 2 + (xy[i + 1] - xy[i]) * .53f * r) / 3) * 3 - w / 2
-                    val y = floor((h / 2 - (xy[i] + xy[i + 1]) * .53f * r) / 3) * 3 - h / 2
-                    q.drawRect(x, y, x + 3, y + 3, fill)
-                }
+            val xy = pairs[0]
+            ink(fill, look.line, 1f)
+            for (i in 0 until 1024 step 4) {
+                val x = floor((w / 2 + (xy[i + 1] - xy[i]) * .53f * r) / 3) * 3 - w / 2
+                val y = floor((h / 2 - (xy[i] + xy[i + 1]) * .53f * r) / 3) * 3 - h / 2
+                q.drawRect(x, y, x + 3, y + 3, fill)
             }
             q.restore()
             return
         }
-        for ((lag, alpha, width) in KNOTS) {
-            val xy = pairs[lag.toInt()]
+        waves(q, .16f) { c, lag, light ->
+            val xy = pairs[lag]
             path.rewind()
             // Mono is a vertical line, wide stereo spreads out (src/ui/scope.rs).
             for (i in 0 until 1024 step 4) {
@@ -388,8 +486,12 @@ class StagePainter {
                 val y = -(xy[i] + xy[i + 1]) * .53f * r
                 if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
             }
-            stroke.strokeWidth = width
-            q.drawPath(path, ink(stroke, look.line, alpha))
+            if (lag == 0) {
+                stroke.strokeWidth = 5f
+                c.drawPath(path, ink(stroke, look.line, .22f))
+            }
+            stroke.strokeWidth = if (lag == 0) 1.6f else 1.4f
+            c.drawPath(path, ink(stroke, look.line, light))
         }
         q.restore()
     }
@@ -402,6 +504,11 @@ class StagePainter {
         lateinit var bitmap: Bitmap
         var pixels = IntArray(0)
 
+        /** Light of every sign or pixel, 0..1, left from the frames before. */
+        var light = FloatArray(0)
+        var kind = -1
+        var at = 0f
+
         fun start(w: Int, h: Int) {
             turn = 1 - turn
             bitmap = pair[turn]?.takeIf { it.width == w && it.height == h } ?: Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { pair[turn] = it }
@@ -409,6 +516,7 @@ class StagePainter {
             canvas.setBitmap(bitmap)
             canvas.setMatrix(null)
             if (pixels.size != w * h) pixels = IntArray(w * h)
+            if (light.size != w * h) light = FloatArray(w * h)
         }
 
         fun read() = bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
@@ -442,11 +550,22 @@ class StagePainter {
         stroke.isAntiAlias = true
         low.read()
         val d = low.pixels
+        // Lines leave an afterglow, bars do not.
+        val life = when (visualizer) { 2 -> .09f; 3 -> .08f; 4 -> .16f; else -> 0f }
+        val kind = visualizer * 4 + glyph
+        if (low.kind != kind) low.light.fill(0f)
+        val fade = if (life > 0) exp(-(clock - low.at).coerceAtLeast(0f) / life) else 0f
+        low.kind = kind
+        low.at = clock
+        val light = low.light
+        for (i in d.indices) light[i] = max(light[i] * fade, min(1f, (d[i] ushr 24) / 170f))
+        val own = (if (visualizer == 1 || visualizer == 3) look.around else look.line) and 0xffffff
         if (glyph == 1) {
-            // Three steps: dark, faint (the grid, the afterglow) and lit.
+            // Steps of light: a big pixel has no shades between them.
             for (i in d.indices) {
-                val a = d[i] ushr 24
-                d[i] = if (a < 40) 0 else (d[i] and 0xffffff) or ((if (a < 150) 0x5a else 0xff) shl 24)
+                val l = light[i]
+                val a = if (l < .12f) 0 else if (l < .45f) 0x59 else if (l < .75f) 0x9e else 0xff
+                d[i] = if (a == 0) 0 else (a shl 24) or (if (d[i] ushr 24 > 100) d[i] and 0xffffff else own)
             }
             low.write()
             rect.set(0f, 0f, cols * k, rows * k)
@@ -457,8 +576,9 @@ class StagePainter {
             val column = if (coloured) blend(x / cols.toFloat()) and 0xffffff else 0
             var i = x
             while (i < d.size) {
-                val a = d[i] ushr 24
-                d[i] = if (a < 34) 0 else (min(255, a * 255 / 150) shl 24) or (if (coloured) column else d[i] and 0xffffff)
+                val l = light[i]
+                val color = if (coloured) column else if (d[i] ushr 24 > 100) d[i] and 0xffffff else own
+                d[i] = if (l < .1f) 0 else ((min(1f, l / .85f).pow(.8f) * 255).toInt() shl 24) or color
                 i += cols
             }
         }
@@ -846,8 +966,9 @@ class StagePainter {
         const val PLATE = 0xff0b1013.toInt()
         const val PAPER = 0xfff4f5f1.toInt()
         const val ORANGE = 0xffff5a1f.toInt()
-        val LINES = listOf(2 to .22f, 1 to .45f, 0 to 1f)
         val AXES = listOf(1f to 1f, 1f to -1f, 0f to 1f, 1f to 0f)
-        val KNOTS = listOf(Triple(2f, .16f, 1.5f), Triple(1f, .32f, 1.5f), Triple(0f, .22f, 5f), Triple(0f, 1f, 1.6f))
+
+        /** Waveforms kept for the afterglow: a third of a second. */
+        const val TRAIL = 9
     }
 }

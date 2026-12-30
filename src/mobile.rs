@@ -58,6 +58,8 @@ pub struct NowPlaying {
     pub title: String,
     pub artist: String,
     pub playing: bool,
+    /// The next track is loading and will start by itself.
+    pub loading: bool,
     pub position_ms: u64,
     pub duration_ms: u64,
 }
@@ -91,6 +93,9 @@ enum Input {
     /// The app is on the screen: in the background only the music is looked after.
     Visible(bool),
 }
+
+/// [`Engine::finished`] after the user closed the player.
+pub const QUIT: &str = "quit";
 
 /// A request from the player to the phone app: "sign-in" opens Google's page, "update" checks
 /// for a new version or installs the downloaded one, "update-auto" checks quietly, "theme"
@@ -151,11 +156,16 @@ impl Engine {
         std::thread::Builder::new()
             .name("player".into())
             .spawn(move || {
-                let reason = match run(cols.max(1), rows.max(1), rx, &f, &n, &s) {
-                    Ok(()) => "quit".to_owned(),
-                    Err(e) => e,
+                // A panic must end the app like any other failure, not leave dead buttons.
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run(cols.max(1), rows.max(1), rx, &f, &n, &s)
+                }));
+                let reason = match result {
+                    Ok(Ok(())) => QUIT.to_owned(),
+                    Ok(Err(e)) => e,
+                    Err(_) => "внутренняя ошибка плеера".to_owned(),
                 };
-                *q.lock().unwrap() = Some(reason);
+                *q.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason);
             })
             .expect("player thread");
         Self {
@@ -254,7 +264,7 @@ impl Engine {
 
     /// Copies the latest frame into `out` if it is newer than `out.seq`.
     pub fn frame_into(&self, out: &mut Frame) -> bool {
-        let f = self.frame.lock().unwrap();
+        let f = self.frame.lock().unwrap_or_else(|e| e.into_inner());
         if f.seq == out.seq {
             return false;
         }
@@ -263,12 +273,12 @@ impl Engine {
     }
 
     pub fn now_playing(&self) -> NowPlaying {
-        self.now.lock().unwrap().clone()
+        self.now.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// Why the player stopped, once it has.
+    /// Why the player stopped, once it has: [`QUIT`] if the user closed it.
     pub fn finished(&self) -> Option<String> {
-        self.quit.lock().unwrap().clone()
+        self.quit.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 
@@ -398,11 +408,13 @@ fn run(
                 .map(|t| t.artist.clone())
                 .unwrap_or_default(),
             playing: app.snapshot.state == TransportState::Playing,
-            position_ms: app.snapshot.position_ms,
-            duration_ms: app.snapshot.duration_ms.unwrap_or(0),
+            loading: app.opening(),
+            // As the listener's clock goes: the phone counts on from it by itself.
+            position_ms: app.shown_ms(app.snapshot.position_ms),
+            duration_ms: app.shown_ms(app.snapshot.duration_ms.unwrap_or(0)),
         };
         {
-            let mut n = now.lock().unwrap();
+            let mut n = now.lock().unwrap_or_else(|e| e.into_inner());
             if *n != playing {
                 *n = playing;
             }

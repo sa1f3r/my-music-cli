@@ -17,12 +17,14 @@ import android.media.AudioPlaybackConfiguration
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.session.PlaybackStateCompat
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import androidx.media.app.NotificationCompat.MediaStyle
 
 /**
@@ -99,6 +101,7 @@ class PlayerService : Service() {
             }
             update(Native.playing())
             resumeWhenSilent()
+            stayAwake()
             handler.postDelayed(this, 500)
         }
     }
@@ -116,30 +119,54 @@ class PlayerService : Service() {
             setCallback(object : MediaSessionCompat.Callback() {
                 override fun onPlay() = toggleIf(false)
                 override fun onPause() = toggleIf(true)
-                override fun onSkipToNext() = Native.key("n", 0)
-                override fun onSkipToPrevious() = Native.key("p", 0)
+                override fun onSkipToNext() = command("next")
+                override fun onSkipToPrevious() = command("previous")
+                override fun onSeekTo(pos: Long) = Native.skinCommand("""{"do":"seekShown","value":$pos}""")
                 override fun onStop() = toggleIf(true)
             })
             setSessionActivity(openApp())
             isActive = true
         }
+        publish(null)
         registerReceiver(noisy, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
-        startForeground(NOTIFICATION, notification(null), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+        // The overload with a type came with Android 10.
+        ServiceCompat.startForeground(this, NOTIFICATION, notification(null), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
         audio.registerAudioPlaybackCallback(sounds, handler)
         handler.post(poll)
     }
 
     private fun toggleIf(playing: Boolean) {
-        if ((last?.playing == true) == playing) Native.setPlaying(!playing)
+        if (playing) Native.setPlaying(false) else command("play")
     }
+
+    /** By name, not by key: keys belong to whatever window the player has open. */
+    private fun command(name: String) = Native.skinCommand("{\"do\":\"$name\"}")
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_PREV -> Native.key("p", 0)
-            ACTION_TOGGLE -> Native.setPlaying(last?.playing != true)
-            ACTION_NEXT -> Native.key("n", 0)
+            ACTION_PREV -> command("previous")
+            ACTION_TOGGLE -> toggleIf(last?.playing == true)
+            ACTION_NEXT -> command("next")
         }
-        return START_STICKY
+        // Without the player a revived service would be a notification with dead buttons.
+        if (!Native.running()) stopSelf()
+        return START_NOT_STICKY
+    }
+
+    private val awake by lazy {
+        (getSystemService(POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "music:playing").apply { setReferenceCounted(false) }
+    }
+    private var heardAt = 0L
+
+    /** The phone must not doze off between two tracks, while the next one is still being found. */
+    private fun stayAwake() {
+        val now = SystemClock.elapsedRealtime()
+        if (last?.playing == true) {
+            if (!awake.isHeld || now - heardAt > 60_000) awake.acquire(10 * 60_000L)
+            heardAt = now
+        } else if (awake.isHeld && now - heardAt > 60_000) {
+            awake.release()
+        }
     }
 
     private fun resumeWhenSilent() {
@@ -163,7 +190,11 @@ class PlayerService : Service() {
             waitingSince = 0L
             pausedByFocus = false
             duck(1f)
-            requestFocus()
+            if (!requestFocus()) {
+                // A call is on: wait for its end if Android promises to tell.
+                pausedByFocus = focusPromised
+                Native.setPlaying(false)
+            }
         }
         if (now == prev) return
         // The system counts the position itself while the music plays: tell it only about changes.
@@ -180,12 +211,21 @@ class PlayerService : Service() {
                     .build(),
             )
         }
+        publish(now)
+        if (prev?.title != now?.title || prev?.artist != now?.artist || prev?.playing != now?.playing) {
+            getSystemService(NotificationManager::class.java).notify(NOTIFICATION, notification(now))
+        }
+    }
+
+    /** Without a state Android gives the session no buttons at all, not even «play». */
+    private fun publish(now: Native.Playing?) {
         session.setPlaybackState(
             PlaybackStateCompat.Builder()
                 .setActions(
                     PlaybackStateCompat.ACTION_PLAY or PlaybackStateCompat.ACTION_PAUSE or
                         PlaybackStateCompat.ACTION_PLAY_PAUSE or PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
-                        PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS or PlaybackStateCompat.ACTION_STOP,
+                        PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS or PlaybackStateCompat.ACTION_STOP or
+                        PlaybackStateCompat.ACTION_SEEK_TO,
                 )
                 .setState(
                     if (now?.playing == true) PlaybackStateCompat.STATE_PLAYING else PlaybackStateCompat.STATE_PAUSED,
@@ -194,10 +234,9 @@ class PlayerService : Service() {
                 )
                 .build(),
         )
-        if (prev?.title != now?.title || prev?.artist != now?.artist || prev?.playing != now?.playing) {
-            getSystemService(NotificationManager::class.java).notify(NOTIFICATION, notification(now))
-        }
     }
+
+    private var focusPromised = false
 
     private fun requestFocus(): Boolean {
         val req = focus ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
@@ -208,10 +247,13 @@ class PlayerService : Service() {
                     .build(),
             )
             .setWillPauseWhenDucked(false)
+            .setAcceptsDelayedFocusGain(true)
             .setOnAudioFocusChangeListener { change -> onFocus(change) }
             .build()
         focus = req
-        return audio.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        val answer = audio.requestAudioFocus(req)
+        focusPromised = answer == AudioManager.AUDIOFOCUS_REQUEST_DELAYED
+        return answer == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
     }
 
     private fun onFocus(change: Int) {
@@ -224,6 +266,11 @@ class PlayerService : Service() {
                 probe(ducking = true)
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                // A track that is still loading must not start into a call.
+                if (last?.loading == true) {
+                    pausedByFocus = true
+                    Native.setPlaying(false)
+                }
                 if (last?.playing != true || fading) return
                 if (audio.mode != AudioManager.MODE_NORMAL) {
                     pausedByFocus = true
@@ -238,6 +285,7 @@ class PlayerService : Service() {
             AudioManager.AUDIOFOCUS_LOSS -> {
                 stopProbe()
                 pausedByFocus = false
+                if (last?.loading == true) Native.setPlaying(false)
                 if (last?.playing == true) {
                     fadeOut()
                     waitingSince = System.currentTimeMillis()
@@ -369,6 +417,7 @@ class PlayerService : Service() {
         runCatching { unregisterReceiver(noisy) }
         audio.unregisterAudioPlaybackCallback(sounds)
         focus?.let { audio.abandonAudioFocusRequest(it) }
+        if (awake.isHeld) awake.release()
         session.release()
         Native.save()
         super.onDestroy()

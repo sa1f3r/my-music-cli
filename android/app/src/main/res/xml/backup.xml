@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <include domain="sharedpref" path="." />
+    <include domain="file" path="term-player" />
+    <!-- The YouTube session: a copy of it is a copy of the account. -->
+    <exclude domain="file" path="term-player/ytm-session" />
+</full-backup-content>

@@ -419,6 +419,11 @@ pub fn command(app: &mut App, text: &str) {
     let string = value.as_str().unwrap_or("");
     match message["do"].as_str().unwrap_or("") {
         "toggle" => app.toggle_pause(),
+        // From the lock screen or a headset: never pauses.
+        "play" if app.snapshot.state != TransportState::Playing => app.toggle_pause(),
+        "play" => {}
+        // In the time the listener sees, which the speed stretches.
+        "seekShown" => app.seek_to_ms(app.track_ms(number as u64)),
         "next" => app.next_track(),
         "previous" => app.tap_previous(),
         "seek" => {
@@ -501,7 +506,9 @@ pub fn command(app: &mut App, text: &str) {
             app.toggle_favorite_radio();
         }
 
-        "settings" => app.open_settings(),
+        // Only the list for the page: the terminal's own settings would swallow every key,
+        // the headset's among them.
+        "settings" => app.refresh_devices(),
         "theme" => app.set_theme(string),
         "palette" => app.set_palette(string),
         "sounds" => app.toggle_ui_sounds(),
@@ -572,6 +579,16 @@ mod tests {
         assert!(next.get("settings").is_none());
         // A web view that outlived the engine starts over.
         assert!(skin.lock().unwrap().since(rev + 1000).is_some());
+    }
+
+    #[test]
+    fn opening_the_settings_page_leaves_the_keys_alone() {
+        let (mut app, _, _) = App::for_test(AppConfig::default());
+        app.mobile = true;
+        command(&mut app, r#"{"do":"settings"}"#);
+        assert!(!app.has_modal());
+        app.config.playback_speed = 0.5;
+        assert_eq!(app.track_ms(app.shown_ms(90_000)), 90_000);
     }
 
     #[test]

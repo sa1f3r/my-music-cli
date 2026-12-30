@@ -5,6 +5,7 @@ const App = (() => {
   const THEMES = [['deck', 'Дека'], ['pixel', 'Пиксель'], ['turntable', 'Вертушка'], ['console', 'Консоль'], ['terminal', 'Терминал']];
   const PALETTES = [['classic', 'Классика'], ['dark', 'Тёмная'], ['soft', 'Мягкая'], ['evening', 'Вечерняя']];
   const COVERS = ['диск', 'плитка', 'статика'], GLYPHS = ['ascii', 'pixel', 'hd'];
+  const COVER_ICONS = ['disc', 'tile', 'still'], HUDS = { deck: 'lcd', pixel: 'scr', turntable: 'gl', console: 'scr2' };
   const VISUALIZERS = ['столбики', 'вокруг', 'осцилл.', 'кольцо', 'вектор', 'выкл'];
   const FOLDER = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40"><rect width="40" height="40" fill="#35586a"/><path d="M8 12h9l3 4h12v14H8z" fill="#ffd98a"/></svg>');
 
@@ -115,10 +116,39 @@ const App = (() => {
 
   // ---- everything a theme can show ----
 
-  const choice = (names, current, pick) => names.map((label, i) => ({ label, on: i === current, pick: pick(i) }));
+  const choice = (names, current, pick) => names.map((label, i) => ({ label, icon: names === COVERS ? COVER_ICONS[i] : '', on: i === current, pick: pick(i) }));
   const memo = {};
   // Lists made on the spot are remade only when what they show changes.
   const keep = (name, key, make) => { const k = JSON.stringify(key); if (!memo[name] || memo[name].k !== k) memo[name] = { k, v: make() }; return memo[name].v; };
+
+  // ---- volume and speed ----
+
+  const times = (v) => (v / 100).toFixed(2) + '×';
+  const told = { vol: 'volume', speed: 'speed' };
+  /** What the knob shows: the hand's value while it turns, then the engine's. */
+  const level = (kind) => V.turning?.kind === kind ? V.turning.value : S.player[told[kind]] ?? 100;
+  let sent = 0, sending = 0, letGo = 0;
+  function set(kind, value, turning) {
+    V.turning = { kind, value };
+    const go = () => { sent = performance.now(); if (V.turning) send(told[V.turning.kind], V.turning.value); };
+    clearTimeout(sending);
+    // The hand is faster than anyone hears: thirty changes a second are enough.
+    if (performance.now() - sent > 33) go(); else sending = setTimeout(go, 33);
+    clearTimeout(letGo);
+    plate(kind === 'vol' ? 'громкость' : 'скорость', kind === 'vol' ? String(value) : times(value), kind === 'vol' ? value / 100 : (value - 50) / 150);
+    if (!turning) release();
+    paint();
+  }
+  function release() {
+    Knobs.hide();
+    letGo = setTimeout(() => { V.turning = null; poll(); render(); }, 220);
+  }
+  const nudge = (by) => set('vol', Math.max(0, Math.min(100, level('vol') + by)));
+
+  /** The value in the middle of the screen, not under the finger. */
+  function plate(label, value, share) {
+    if (screen === 'player') Knobs.show(label, value, share, HUDS[theme], (!V.text && canvases.stage) || root.querySelector('.lines'));
+  }
 
   function values() {
     const p = S.player, l = S.local, y = S.youtube, s = S.settings, ms = position(), dur = p.dur || 0, k = speed();
@@ -126,23 +156,24 @@ const App = (() => {
     const text = lyricValues(ms), kind = p.visualizer, place = l.place;
     const tab = p.tab === 'youtube' ? 1 : p.tab === 'radio' ? 2 : 0;
     const search = tab === 0 ? l.search : undefined;
-    const station = radio().find((x) => x.on);
+    const station = radio().find((x) => x.on), vol = level('vol'), spd = level('speed'), spDeg = Knobs.KINDS.speed.turn(spd);
     return {
       palC: 'p' + Math.max(0, palette), click,
       // player
       title: p.title || 'Ничего не играет', artist: p.artist || (p.id ? '' : 'выбери трек в списке'), album: p.album || '', quality: [p.quality, p.showLyrics && p.id && !live && !S.lyrics.lines.length && (S.lyrics.kind === 'loading' ? 'ищу текст…' : 'без текста')].filter(Boolean).join(' · '),
       pos: p.place ? `${p.place[0]} из ${p.place[1]}` : live ? 'в эфире' : '', time: busy ? '…' : live ? 'эфир' : clock(ms / k), left: live || !dur ? '' : '-' + clock((dur - ms) / k),
       sec: dur ? Math.round(ms / dur * 400) * 2.5 : 0, secPct: share,
-      seek: (e) => { V.seeking = +e.target.value; }, seekEnd: (e) => { V.seeking = null; if (dur) act('seek', Math.round(e.target.value / 1000 * dur))(); },
+      seek: (e) => { if (!dur) return; V.seeking = +e.target.value; const at = V.seeking / 1000 * dur; plate(`из ${clock(dur / k)}`, clock(at / k), V.seeking / 1000); paint(); },
+      seekEnd: (e) => { V.seeking = null; Knobs.hide(300); if (!dur) return; const at = Math.round(e.target.value / 1000 * dur); S.player = { ...p, pos: at }; heardAt = performance.now(); act('seek', at)(); paint(); },
       playing: playing() || busy, paused: !playing() && !busy, playLabel: playing() ? 'Пауза' : 'Играть', toggle: act('toggle'),
       nx: act('next'), pv: act('previous'), b10: act('skip', -10000), f10: act('skip', 10000),
-      vol: p.volume ?? 0, volPct: (p.volume ?? 0) + '%', volDeg: `rotate(${(p.volume ?? 0) * 2.7 - 135}deg)`, setVol: (e) => act('volume', +e.target.value)(),
-      volUp: () => act('volume', Math.min(100, (p.volume ?? 0) + 5))(), volDn: () => act('volume', Math.max(0, (p.volume ?? 0) - 5))(),
-      speed: p.speed ?? 100, speedPct: ((p.speed ?? 100) - 50) / 1.5 + '%', speedT: ((p.speed ?? 100) / 100).toFixed(2) + '×', setSpeed: (e) => act('speed', Math.round(e.target.value / 5) * 5)(), spR: act('speed', 100),
+      vol, volDeg: `rotate(${Knobs.KINDS.vol.turn(vol)}deg)`, volArc: `${vol} 200`, volP: `${vol}%`, volOff: vol !== 100, volR: () => set('vol', 100),
+      volUp: () => nudge(5), volDn: () => nudge(-5),
+      speed: spd, speedT: times(spd), spDeg: `rotate(${spDeg}deg)`, spArc: `0 ${Math.min(50, 50 + spDeg / 2.7)} ${Math.abs(spDeg) / 2.7} 200`, spP: `${(spd - 50) / 1.5}%`, spOff: spd !== 100, spR: () => set('speed', 100),
       shuffle: !!p.shuffle, shuffleT: act('shuffle'), rep: p.repeat > 0, repL: ['повтор', 'все', 'трек'][p.repeat || 0], repT: act('repeat'),
       canDl: p.download && p.download !== 'none', dl: p.download === 'busy' || p.download === 'done', dlL: { ready: 'скачать', busy: 'качаю…', done: 'скачано' }[p.download], dlT: act('download'),
       cvS: keep('cv', p.cover, () => choice(COVERS, p.cover, (i) => act('cover', i))), cm: keep('cm', p.glyph, () => choice(['ASCII', 'Pixel', 'HD'], p.glyph, (i) => act('glyph', i))),
-      cvL: COVERS[p.cover], cvT: act('cover', (p.cover + 1) % 3), cmL: GLYPHS[p.glyph], cmT: act('glyph', (p.glyph + 1) % 3), vzL: VISUALIZERS[kind], vzT: act('visualizer'),
+      cvL: COVERS[p.cover], cvI: COVER_ICONS[p.cover], vzI: kind ?? 5, repI: p.repeat || 0, cvT: act('cover', (p.cover + 1) % 3), cmL: GLYPHS[p.glyph], cmT: act('glyph', (p.glyph + 1) % 3), vzL: VISUALIZERS[kind], vzT: act('visualizer'),
       cvDeg: `rotate(${p.cover * 50 - 50}deg)`, cmDeg: `rotate(${p.glyph * 50 - 50}deg)`, vzDeg: `rotate(${kind * 36 - 90}deg)`,
       arm: `rotate(${p.cover === 0 && p.id ? 4 + (dur ? Math.round(ms / dur * 170) / 10 : 0) : -14}deg)`,
       vec: kind === 4, line: kind === 0 || kind === 2, noStrip: kind === 1 || kind === 3 || kind === 5,
@@ -151,9 +182,9 @@ const App = (() => {
       // around the lists
       tabs: keep('tabs', [tab, V.page], () => choice(['Музыка', 'YouTube', 'Радио'], V.page === 'settings' ? -1 : tab, (i) => () => { V.page = 'list'; act('tab', ['local', 'youtube', 'radio'][i])(); render(); })),
       settingsOn: V.page === 'settings', openSettings: show('settings'), openPlayer: show('player'), close: show('list'),
-      views: keep('views', l.view, () => choice(['Треки', 'Альбомы', 'Артисты', 'Плейлисты'], l.view, (i) => () => { V.top = 0; act('view', i)(); })),
-      q: search, setQ: (e) => { const q = e.target.value; clearTimeout(typing); typing = setTimeout(() => { V.top = 0; act('search', q)(); }, 150); },
-      find: (e) => { e.preventDefault?.(); if (e.key && e.key !== 'Enter') return; clearTimeout(typing); send('search', e.target.value); act('submit')(); e.target.blur(); },
+      views: keep('views', l.view, () => choice(['Треки', 'Альбомы', 'Артисты', 'Плейлисты'], l.view, (i) => () => { V.top = 0; V.restore = true; act('view', i)(); })),
+      q: search, setQ: (e) => { const q = e.target.value; clearTimeout(typing); typing = setTimeout(() => { V.top = 0; V.restore = true; act('search', q)(); }, 150); },
+      find: (e) => { e.preventDefault?.(); if (e.key && e.key !== 'Enter') return; clearTimeout(typing); V.top = 0; V.restore = true; send('search', e.target.value); act('submit')(); e.target.blur(); },
       now: keep('now', [p.id, p.title, p.artist], () => ({ title: p.title || 'Ничего не играет', artist: p.artist || (p.id ? '' : 'выбери трек'), img: picture(p.id, 200) || 'note.svg' })),
       inside: !!place, outside: !place, placeT: place?.title || '', placeS: place ? [place.subtitle, place.tracks].filter(Boolean).join(', ') : '', placeImg: picture(place?.cover, 400), hasTracks: place ? !/^0 /.test(place.tracks) : false,
       up: act('up'), playAll: () => { act('playAll')(); show('player')(); },
@@ -202,6 +233,7 @@ const App = (() => {
     const next = wantedScreen();
     if (!view || screen === next) { paint(); return; }
     turning = true;
+    if (screen === 'player') Knobs.cancel();
     takeBack();
     Motion.turn(next === 'player' ? 'up' : screen === 'player' ? 'down' : 'fade', () => { turning = false; paint(); });
   }
@@ -219,6 +251,7 @@ const App = (() => {
     const scope = values();
     if (!view) { view = View.mount(templates[next], root); watch(); }
     view.update(scope);
+    fitWords();
     Motion.follow(root, next);
     soften(scope);
     bars(next);
@@ -230,6 +263,20 @@ const App = (() => {
     wake();
     measureList();
     followLyrics(scope.lineAt);
+  }
+
+  /** Long lines of a song: first the neighbours give way, then the line itself is cut. */
+  let fitted = '';
+  function fitWords() {
+    const words = root.querySelector('.ly'), panel = words?.closest('[data-p]');
+    if (!panel) { fitted = ''; return; }
+    const key = words.textContent + panel.clientHeight + panel.clientWidth;
+    if (key === fitted && words.fitted) return;
+    fitted = key; words.fitted = true;
+    words.classList.remove('t1', 't2', 't3');
+    const canvas = panel.querySelector('[data-r=strip]'), flat = canvas && canvas.parentNode === panel;
+    const over = () => { const a = panel.getBoundingClientRect(), b = words.getBoundingClientRect(), pad = parseFloat(getComputedStyle(panel).paddingBottom); return b.bottom > a.bottom + .5 - Math.min(pad, 4) || panel.scrollHeight > panel.clientHeight + 1 || words.previousElementSibling && b.top < words.previousElementSibling.getBoundingClientRect().bottom - 1 || flat && canvas.clientHeight < 30; };
+    for (const step of ['t1', 't2', 't3']) { if (!over()) return; words.classList.add(step); }
   }
 
   // What was replaced on the spot appears softly: the next line of a song, another cover, a list.
@@ -315,15 +362,17 @@ const App = (() => {
   let toastTimer = 0;
   function toast(text) { V.toast = text; clearTimeout(toastTimer); toastTimer = setTimeout(() => { V.toast = ''; render(); }, 4000); }
 
+  const paletteOf = (name) => Math.max(0, PALETTES.findIndex(([id]) => id === name));
   async function dress(id, colours) {
-    const index = Math.max(0, PALETTES.findIndex(([name]) => name === colours));
+    const index = paletteOf(colours);
     if (id === 'terminal' || !THEMES.some(([name]) => name === id)) return;
     if (id !== theme) {
       theme = id;
       const page = new DOMParser().parseFromString(await (await fetch(`themes/${id}.html`)).text(), 'text/html');
       if (theme !== id) return;
       await fontsOf(page);
-      Motion.turn('fade', () => wear(page, index));
+      // The palette may have been changed while the files were read.
+      Motion.turn('fade', () => wear(page, paletteOf(S.settings.palette)));
       return;
     }
     if (index !== palette) Motion.turn('fade', () => { colour(index); paint(); });
@@ -375,6 +424,13 @@ const App = (() => {
 
   let given = '', lent = false;
   const hex = (c) => { const n = (c.match(/[\d.]+/g) || []).map(Number); return c[0] === '#' ? (c.length < 6 ? '#' + [...c.slice(1, 4)].map((x) => x + x).join('') : c) : '#' + [Math.round((n[3] ?? 1) * 255), n[0] | 0, n[1] | 0, n[2] | 0].map((x) => x.toString(16).padStart(2, '0')).join(''); };
+  /** The plate with a value lies over the picture: the phone leaves its place free. */
+  function hole(at, k) {
+    const h = Knobs.place();
+    if (!h) return null;
+    const r = h.getBoundingClientRect();
+    return [(r.left - at[0]) / k, (r.top - at[1]) / k, r.width / k, r.height / k, parseFloat(getComputedStyle(h).borderTopLeftRadius) || 0].map((n) => Math.round(n * 10) / 10);
+  }
   function lend(scope) {
     const p = S.player, c = canvases.stage;
     if (!Phone.stage || screen !== 'player' || !c || turning || Motion.busy || document.hidden) return;
@@ -385,6 +441,7 @@ const App = (() => {
       cover: p.cover, glyph: p.glyph, visualizer: p.visualizer, playing: playing(), song: p.id || '', artist: stage.names[0], album: stage.names[1],
       progress: Math.round(stage.progress * 100) / 100, look: { ...stage.look, v: hex(stage.look.v), v2: hex(stage.look.v2), va: hex(stage.look.va), hub: hex(stage.look.hub), swatches: 0 },
       arm: over ? [(box.left - at[0]) / k, (box.top - at[1]) / k, parseFloat(scope.arm.slice(7)), ...[0, 1, 2].map((i) => hex(getComputedStyle(over.children[i]).stroke)), hex(getComputedStyle(over.children[3]).fill)] : null,
+      plate: hole(at, k),
       holes: [...root.querySelectorAll('[data-fit] .rb')].map((b) => { const r = b.getBoundingClientRect(); return [(r.left + r.width / 2 - at[0]) / k, (r.top + r.height / 2 - at[1]) / k, (r.width / 2 + 3) / k]; }),
     };
     const key = JSON.stringify(o);
@@ -452,6 +509,16 @@ const App = (() => {
     root.addEventListener('click', click);
     // On pause nothing else would hand the picture over to the phone.
     Motion.settled = render;
+    Knobs.start(root, {
+      value: level,
+      start: (kind, value) => set(kind, value, true),
+      move: (kind, value, home) => { if (S.settings.sounds) Phone.tick?.(home); set(kind, value, true); },
+      end: () => release(),
+      again: (name) => values()[name](),
+    });
+    Knobs.gone(render);
+    // A slider let go by a scroll or a call says nothing: the place shown must not stay behind.
+    root.addEventListener('pointercancel', () => setTimeout(() => { if (V.seeking != null) { V.seeking = null; Knobs.hide(0); render(); } }, 60));
     window.addEventListener('resize', () => { moved = true; fit(); render(); });
     fit(); poll();
     // The player needs its clock and words ten times a second, lists only the seconds.

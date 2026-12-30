@@ -8,6 +8,7 @@ import android.media.SoundPool
 import android.net.Uri
 import android.os.PowerManager
 import android.util.LruCache
+import android.view.HapticFeedbackConstants
 import android.webkit.JavascriptInterface
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
@@ -114,6 +115,12 @@ class SkinView(context: Context, private val onBars: (Int, Int) -> Unit) : WebVi
         /** The phone saves power: pictures move at half the speed. */
         @JavascriptInterface
         fun saving(): Boolean = context.getSystemService(PowerManager::class.java).isPowerSaveMode
+
+        /** The click of a knob under the finger; the phone's own setting decides whether it is felt. */
+        @JavascriptInterface
+        fun tick(strong: Boolean) {
+            post { performHapticFeedback(if (strong) HapticFeedbackConstants.CONTEXT_CLICK else HapticFeedbackConstants.CLOCK_TICK) }
+        }
 
         /** What the phone draws over the page now, null for nothing (app.js, lend). */
         @JavascriptInterface

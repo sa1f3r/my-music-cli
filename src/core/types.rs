@@ -246,7 +246,9 @@ pub enum AudioEvent {
         track_id: TrackId,
         request_id: RequestId,
     },
+    /// The source broke off: its link has expired or (`network`) the connection was lost.
     SourceExpired {
+        network: bool,
         request_id: RequestId,
         track_id: TrackId,
         position_ms: u64,

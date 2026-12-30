@@ -20,6 +20,7 @@ import android.view.View
 import android.widget.FrameLayout
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.max
@@ -35,12 +36,16 @@ class StageLayer(private val page: SkinView, private val frame: FrameLayout) {
     private val context: Context = page.context
     private val thread = HandlerThread("stage").apply { start() }
     private val handler = Handler(thread.looper)
+    private val loader = Executors.newSingleThreadExecutor()
     private val stage = Pane()
     private val strip = Pane()
 
     /** Only the drawing thread touches these. */
     private val painter = StagePainter()
     private var scene: Scene? = null
+
+    /** Read by the loader as well. */
+    @Volatile
     private var song = ""
     private var ticking = false
     private var last = 0L
@@ -58,6 +63,7 @@ class StageLayer(private val page: SkinView, private val frame: FrameLayout) {
         val playing = o.getBoolean("playing")
         val arm: JSONArray? = o.optJSONArray("arm")
         val holes: JSONArray = o.getJSONArray("holes")
+        val plate: JSONArray? = o.optJSONArray("plate")
         val listens = o.getInt("visualizer") != 5
     }
 
@@ -171,6 +177,7 @@ class StageLayer(private val page: SkinView, private val frame: FrameLayout) {
         handler.removeCallbacksAndMessages(null)
         handler.post {
             scene = null
+            loader.shutdownNow()
             thread.quitSafely()
         }
     }
@@ -193,14 +200,29 @@ class StageLayer(private val page: SkinView, private val frame: FrameLayout) {
         look = seen
         if (song != o.getString("song") || scene == null && song.isEmpty()) {
             song = o.getString("song")
-            val bytes = if (song.isEmpty()) null else Native.cover(song, 640)
-            painter.load(bytes?.let { BitmapFactory.decodeByteArray(it, 0, it.size) })
+            val wantedSong = song
+            runCatching { loader.execute { loadCover(wantedSong) } }
         }
         for ((pane, at) in listOf(stage to next.stage, strip to next.strip)) if (at != null) {
             pane.w = max(1f, at.getDouble(4).toFloat())
             pane.h = max(1f, at.getDouble(5).toFloat())
         }
         scene = next
+    }
+
+    /** From a file or the network, while the picture before goes on turning. */
+    private fun loadCover(wanted: String) {
+        // Skipped meanwhile: nobody will see it.
+        if (song != wanted) return
+        val bytes = if (wanted.isEmpty()) null else runCatching { Native.cover(wanted, 640) }.getOrNull()
+        val cover = bytes?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
+        handler.post {
+            if (song == wanted) {
+                painter.load(cover)
+                fade = .1f
+                wake()
+            }
+        }
     }
 
     private fun wake() {
@@ -236,8 +258,14 @@ class StageLayer(private val page: SkinView, private val frame: FrameLayout) {
             scene.arm?.let { armTo = it.getDouble(2).toFloat() }
             armAt = if (last == 0L || !announced || abs(armTo - armAt) < .05f) armTo else armAt + (armTo - armAt) * (1 - exp(-dt / .13f))
             place = "${painter.angle} ${painter.speed}"
-            val drawn = stage.paint { g -> drawStage(g, scene) }
-            if (scene.strip != null) strip.paint { g -> faded(g, strip) { painter.drawStrip(g, strip.w, strip.h) } }
+            val drawn = stage.paint { g ->
+                painter.scale = g.width / stage.w
+                drawStage(g, scene)
+            }
+            if (scene.strip != null) strip.paint { g ->
+                painter.scale = g.width / strip.w
+                faded(g, strip) { painter.drawStrip(g, strip.w, strip.h) }
+            }
             if (drawn && !announced) {
                 announced = true
                 page.post { page.evaluateJavascript("App.taken()", null) }
@@ -267,8 +295,12 @@ class StageLayer(private val page: SkinView, private val frame: FrameLayout) {
 
     private fun drawStage(g: Canvas, scene: Scene) {
         // Round buttons in the corners stay above the picture.
-        if (scene.holes.length() > 0) {
+        if (scene.holes.length() > 0 || scene.plate != null) {
             holes.rewind()
+            scene.plate?.let {
+                fun at(i: Int) = it.getDouble(i).toFloat()
+                holes.addRoundRect(at(0), at(1), at(0) + at(2), at(1) + at(3), at(4), at(4), Path.Direction.CW)
+            }
             for (i in 0 until scene.holes.length()) scene.holes.getJSONArray(i).let {
                 holes.addCircle(it.getDouble(0).toFloat(), it.getDouble(1).toFloat(), it.getDouble(2).toFloat(), Path.Direction.CW)
             }

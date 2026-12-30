@@ -19,6 +19,8 @@ pub(super) enum TransitionStatus {
 pub struct OutputSharedState {
     queue_revision: AtomicU64,
     transition_gate: AtomicU64,
+    /// Token of the transition that has happened last; the gate may already hold the next one.
+    passed: AtomicU64,
     pub active_generation: AtomicU64,
     pub ended_generation: AtomicU64,
     pub current_track_id: AtomicU64,
@@ -55,6 +57,7 @@ impl OutputSharedState {
         Self {
             queue_revision: AtomicU64::new(0),
             transition_gate: AtomicU64::new(0),
+            passed: AtomicU64::new(0),
             active_generation: AtomicU64::new(0),
             ended_generation: AtomicU64::new(0),
             current_track_id: AtomicU64::new(0),
@@ -118,7 +121,11 @@ impl OutputSharedState {
         let Some(transition) = block.transition else {
             return true;
         };
-        self.current_queue_revision() == transition.queue_revision
+        // The first block turns the gate; the ones behind it belong to the same track.
+        if self.passed.load(Ordering::Acquire) == transition.token {
+            return true;
+        }
+        let passes = self.current_queue_revision() == transition.queue_revision
             && self
                 .transition_gate
                 .compare_exchange(
@@ -127,7 +134,11 @@ impl OutputSharedState {
                     Ordering::AcqRel,
                     Ordering::Acquire,
                 )
-                .is_ok()
+                .is_ok();
+        if passes {
+            self.passed.store(transition.token, Ordering::Release);
+        }
+        passes
     }
 
     pub fn set_volume(&self, v: f32) {

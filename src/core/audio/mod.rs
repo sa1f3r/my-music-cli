@@ -5,7 +5,7 @@ pub mod shared;
 pub mod speed;
 
 use crate::core::queue::QueueTransition;
-use crate::core::stream::http_source::EXPIRED_URL;
+use crate::core::stream::http_source::{EXPIRED_URL, NETWORK_ERROR};
 use crate::core::types::{
     AnalysisConsumer, AudioCommand, AudioEvent, OutputFormatInfo, OutputMode, Playable,
     PlaybackSnapshot, SourceFormatInfo, TrackId, TrackSource, TransportState,
@@ -211,12 +211,17 @@ impl AudioEngine {
 
     #[cfg(test)]
     pub(crate) fn for_stream_test() -> (Self, impl FnMut() -> Option<PcmBlock>) {
+        Self::for_stream_test_with(16)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_stream_test_with(blocks: usize) -> (Self, impl FnMut() -> Option<PcmBlock>) {
         use ringbuf::traits::Consumer;
         let (cmd_tx, cmd_rx) = bounded(64);
         let (evt_tx, evt_rx) = bounded(128);
         let shared_state = Arc::new(OutputSharedState::new(1.0));
         let snapshot_meta = Arc::new(std::sync::Mutex::new(SnapshotMeta::default()));
-        let (pcm, mut output) = HeapRb::<PcmBlock>::new(16).split();
+        let (pcm, mut output) = HeapRb::<PcmBlock>::new(blocks).split();
         let format = OutputFormatInfo {
             device_name: "Test".into(),
             sample_rate: 48_000,
@@ -275,6 +280,10 @@ impl AudioEngine {
     #[cfg(test)]
     pub(crate) fn set_test_state(&self, state: TransportState) {
         self.snapshot_meta.lock().unwrap().state = state;
+    }
+
+    pub fn set_volume(&self, volume: f32) {
+        self.shared_state.set_volume(volume);
     }
 
     pub fn set_queue_revision(&self, revision: u64) {
@@ -429,6 +438,10 @@ fn run_control_loop(
     // Half a second of sound is decoded ahead: fill it to the top, then sleep until half is
     // played, instead of waking for every five milliseconds of it.
     let mut filling = true;
+    // Blocks queued since the last seek or track change; the older ones are thrown away unheard.
+    let mut fresh = 0usize;
+    // The track is decoded to its end and its last half second is still playing.
+    let mut drained: Option<TrackDecoder> = None;
 
     let (icy_tx, icy_rx) = bounded::<String>(16);
 
@@ -473,20 +486,25 @@ fn run_control_loop(
         let mut pending_vol: Option<f32> = None;
         let mut should_exit = false;
 
-        let queued = prod.occupied_len();
+        let queued = prod.occupied_len().min(fresh);
         if queued <= PCM_BLOCKS / 2 {
             filling = true;
         } else if prod.vacant_len() == 0 {
             filling = false;
         }
+        // Full of blocks from before a seek: the device throws them out within a few milliseconds.
+        let clogged = filling && prod.vacant_len() == 0;
         let poll_timeout = if current.is_some() && (playing || !filling) {
             refill_wait(queued, out_info.sample_rate)
         } else {
             Duration::from_millis(15)
         };
 
-        let first_cmd = if pending_transition.is_some() {
-            cmd_rx.recv_timeout(Duration::from_millis(5)).ok()
+        let first_cmd = if !playing && (clogged || pending_transition.is_some()) {
+            // Paused: the device takes nothing, and a command wakes the thread anyway.
+            cmd_rx.recv_timeout(Duration::from_millis(200)).ok()
+        } else if pending_transition.is_some() || clogged {
+            cmd_rx.recv_timeout(Duration::from_millis(3)).ok()
         } else if current.is_some() && playing && filling {
             cmd_rx.try_recv().ok()
         } else {
@@ -528,6 +546,7 @@ fn run_control_loop(
                 }
                 TransitionStatus::Cancelled => {
                     pending_transition = None;
+                    fresh = 0;
                     filling = true;
                 }
                 TransitionStatus::Waiting => {}
@@ -554,7 +573,7 @@ fn run_control_loop(
                 AudioCommand::SetPaused(p) => {
                     playing = !p;
                     shared.paused.store(p, Ordering::Release);
-                    if current.is_some() {
+                    if current.is_some() || pending_transition.is_some() || drained.is_some() {
                         set_state(
                             if p {
                                 TransportState::Paused
@@ -619,10 +638,12 @@ fn run_control_loop(
                             // Drop the old callback before changing its generation or position.
                             out_info = opened.output.info().clone();
                             output = Some(opened.output);
+                            drained = None;
                             stream_running = true;
                             idle_since = None;
                             prod = opened.pcm;
                             generation += 1;
+                            fresh = 0;
                             shared
                                 .active_generation
                                 .store(generation, Ordering::Release);
@@ -678,6 +699,7 @@ fn run_control_loop(
                                         idle_since = None;
                                         analysis = Some(restored.analysis);
                                         generation += 1;
+                                        fresh = 0;
                                         shared
                                             .active_generation
                                             .store(generation, Ordering::Release);
@@ -723,7 +745,9 @@ fn run_control_loop(
                     }
                 }
                 AudioCommand::Stop => {
+                    drained = None;
                     generation += 1;
+                    fresh = 0;
                     shared
                         .active_generation
                         .store(generation, Ordering::Release);
@@ -764,9 +788,11 @@ fn run_control_loop(
                     request_id,
                 } => {
                     pending_seek = None;
+                    drained = None;
                     active_request_id = request_id;
                     pending_transition = None;
                     generation += 1;
+                    fresh = 0;
                     shared
                         .active_generation
                         .store(generation, Ordering::Release);
@@ -796,7 +822,9 @@ fn run_control_loop(
                             }
                             match decoder.next_block(generation) {
                                 DecodeStep::Block(block) => {
-                                    let _ = prod.try_push(block);
+                                    if prod.try_push(block).is_ok() {
+                                        fresh += 1;
+                                    }
                                 }
                                 DecodeStep::Eof => break,
                                 DecodeStep::Error(error) => return Err(error),
@@ -868,12 +896,17 @@ fn run_control_loop(
             shared.set_volume(v);
         }
 
+        if pending_seek.is_some() && current.is_none() {
+            // A seek back from the last half second.
+            current = drained.take();
+        }
         if let Some((target_ms, request_id)) = pending_seek
             && let Some(dec) = current.as_mut()
         {
             pending_transition = None;
             primed = None;
             generation += 1;
+            fresh = 0;
             shared
                 .active_generation
                 .store(generation, Ordering::Release);
@@ -894,7 +927,7 @@ fn run_control_loop(
                         shared.position_ms.load(Ordering::Acquire),
                         playing,
                     );
-                    if e.contains(EXPIRED_URL) {
+                    if e.contains(EXPIRED_URL) || e.contains(NETWORK_ERROR) {
                         current = None;
                         playing = false;
                         shared.paused.store(true, Ordering::Release);
@@ -907,6 +940,7 @@ fn run_control_loop(
         let ended_gen = shared.ended_generation.load(Ordering::Acquire);
         if ended_gen == generation && ended_gen != last_reported_ended_gen {
             last_reported_ended_gen = ended_gen;
+            drained = None;
             if let Some(tid) = active_track_id {
                 playing = false;
                 shared.paused.store(true, Ordering::Release);
@@ -915,6 +949,24 @@ fn run_control_loop(
                     track_id: tid,
                     request_id: active_request_id,
                 });
+            }
+        }
+
+        // The next track goes on right behind the first block of it: with that one alone the
+        // device would run dry at the seam before this thread wakes.
+        if let Some((transition, _, decoder)) = pending_transition.as_mut() {
+            while prod.vacant_len() > 0 {
+                match decoder.next_block(generation) {
+                    DecodeStep::Block(mut block) => {
+                        block.transition = Some(*transition);
+                        if prod.try_push(block).is_err() {
+                            break;
+                        }
+                        fresh = (fresh + 1).min(PCM_BLOCKS);
+                    }
+                    // Its end or an error is met again when it has become the current track.
+                    DecodeStep::Eof | DecodeStep::Error(_) => break,
+                }
             }
         }
 
@@ -930,6 +982,7 @@ fn run_control_loop(
                         if prod.try_push(b).is_err() {
                             break;
                         }
+                        fresh = (fresh + 1).min(PCM_BLOCKS);
                         pushed += 1;
                     }
                     DecodeStep::Eof => {
@@ -938,7 +991,9 @@ fn run_control_loop(
                             && shared.arm_transition(transition)
                         {
                             block.transition = Some(transition);
-                            let _ = prod.try_push(block);
+                            if prod.try_push(block).is_ok() {
+                                fresh = (fresh + 1).min(PCM_BLOCKS);
+                            }
                             pending_transition = Some((transition, playable, decoder));
                         } else {
                             let eof_block = PcmBlock {
@@ -947,8 +1002,10 @@ fn run_control_loop(
                                 is_track_end: true,
                                 ..PcmBlock::default()
                             };
-                            let _ = prod.try_push(eof_block);
-                            current = None;
+                            if prod.try_push(eof_block).is_ok() {
+                                fresh = (fresh + 1).min(PCM_BLOCKS);
+                                drained = current.take();
+                            }
                         }
                         break;
                     }
@@ -983,8 +1040,10 @@ fn report_source_error(
     position_ms: u64,
     autoplay: bool,
 ) {
-    let event = if message.contains(EXPIRED_URL) {
+    let network = message.contains(NETWORK_ERROR);
+    let event = if network || message.contains(EXPIRED_URL) {
         AudioEvent::SourceExpired {
+            network,
             request_id,
             track_id,
             position_ms,
@@ -1041,6 +1100,140 @@ mod tests {
             .max_by(|(_, a), (_, b)| a.total_cmp(b))
             .unwrap()
             .0
+    }
+
+    /// A device that plays in real time, eight blocks at once; returns how long it was silent.
+    fn silence_after(
+        pull: &mut impl FnMut() -> Option<PcmBlock>,
+        wanted: impl Fn(&PcmBlock) -> bool,
+        time: Duration,
+    ) -> Duration {
+        let block = Duration::from_micros(BLOCK_FRAMES as u64 * 1_000_000 / 48_000);
+        let end = Instant::now() + time;
+        let (mut heard, mut dry) = (false, Duration::ZERO);
+        while Instant::now() < end {
+            for _ in 0..4 {
+                match pull() {
+                    Some(b) if wanted(&b) => heard = true,
+                    Some(_) => {}
+                    None if heard => dry += block,
+                    None => {}
+                }
+            }
+            std::thread::sleep(block * 4);
+        }
+        assert!(heard, "nothing was played");
+        dry
+    }
+
+    fn silent_wav(name: &str, seconds: f32) -> (std::path::PathBuf, Playable) {
+        let bytes = (seconds * 48_000.0) as usize * 2;
+        let mut wav = Vec::with_capacity(44 + bytes);
+        wav.extend(b"RIFF");
+        wav.extend((bytes as u32 + 36).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend(1u16.to_le_bytes());
+        wav.extend(1u16.to_le_bytes());
+        wav.extend(48_000u32.to_le_bytes());
+        wav.extend(96_000u32.to_le_bytes());
+        wav.extend(2u16.to_le_bytes());
+        wav.extend(16u16.to_le_bytes());
+        wav.extend(b"data");
+        wav.extend((bytes as u32).to_le_bytes());
+        wav.resize(44 + bytes, 0);
+        let path = std::env::temp_dir().join(format!("music-{}-{name}.wav", std::process::id()));
+        std::fs::write(&path, wav).unwrap();
+        let playable = Playable {
+            track_id: 7,
+            title: name.into(),
+            artist: String::new(),
+            duration_ms: None,
+            source: TrackSource::Local(path.clone()),
+        };
+        (path, playable)
+    }
+
+    fn open(engine: &AudioEngine, playable: Playable) {
+        engine
+            .cmd_tx
+            .send(AudioCommand::Open {
+                playable,
+                autoplay: true,
+                resume_ms: None,
+                request_id: 1,
+            })
+            .unwrap();
+    }
+
+    fn wait_for(engine: &AudioEngine, state: TransportState) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while engine.snapshot().state != state {
+            assert!(Instant::now() < deadline, "never became {state:?}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn seeking_does_not_leave_a_hole_behind_the_old_blocks() {
+        let (path, playable) = silent_wav("seek", 30.0);
+        let (engine, mut pull) = AudioEngine::for_stream_test_with(PCM_BLOCKS);
+        open(&engine, playable);
+        wait_for(&engine, TransportState::Playing);
+        let mut dry = Duration::ZERO;
+        for (n, target_ms) in [12_000u64, 3_000, 20_000, 8_000].into_iter().enumerate() {
+            silence_after(&mut pull, |_| true, Duration::from_millis(330));
+            engine
+                .cmd_tx
+                .send(AudioCommand::Seek {
+                    target_ms,
+                    request_id: n as u64 + 2,
+                })
+                .unwrap();
+            dry += silence_after(
+                &mut pull,
+                move |b| b.start_ms.abs_diff(target_ms) < 400,
+                Duration::from_millis(260),
+            );
+        }
+        std::fs::remove_file(path).unwrap();
+        // The old loop slept up to 200 ms after each of these seeks.
+        assert!(dry < Duration::from_millis(90), "silent for {dry:?}");
+    }
+
+    #[test]
+    fn a_track_can_be_paused_and_rewound_in_its_last_half_second() {
+        let (path, playable) = silent_wav("tail", 0.4);
+        let (engine, mut pull) = AudioEngine::for_stream_test_with(PCM_BLOCKS);
+        open(&engine, playable);
+        wait_for(&engine, TransportState::Playing);
+        // All of it is decoded by now, most of it still waits to be played.
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(pull().is_some());
+        engine.cmd_tx.send(AudioCommand::SetPaused(true)).unwrap();
+        wait_for(&engine, TransportState::Paused);
+        engine.cmd_tx.send(AudioCommand::SetPaused(false)).unwrap();
+        wait_for(&engine, TransportState::Playing);
+        engine
+            .cmd_tx
+            .send(AudioCommand::Seek {
+                target_ms: 0,
+                request_id: 2,
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut again = 0;
+        loop {
+            match pull() {
+                Some(block) if block.is_track_end => break,
+                Some(_) => again += 1,
+                None => std::thread::sleep(Duration::from_millis(1)),
+            }
+            assert!(Instant::now() < deadline, "no end after the seek");
+        }
+        std::fs::remove_file(path).unwrap();
+        assert!(again > 60, "only {again} blocks after the seek");
+        wait_for(&engine, TransportState::Stopped);
     }
 
     #[test]

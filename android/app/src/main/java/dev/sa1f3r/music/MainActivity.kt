@@ -30,6 +30,7 @@ import android.widget.Toast
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import java.io.File
 
 class MainActivity : Activity() {
     /** The whole screen; one of [terminal] and [skin] is inside, by the chosen theme. */
@@ -130,7 +131,17 @@ class MainActivity : Activity() {
         }
     }
 
+    override fun onRequestPermissionsResult(code: Int, permissions: Array<String>, results: IntArray) {
+        super.onRequestPermissionsResult(code, permissions, results)
+        // Refused for good: Android no longer asks, only its settings can allow it.
+        if (code == 1 && !hasStorage() && permissions.none(::shouldShowRequestPermissionRationale)) {
+            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+        }
+    }
+
     private fun startPlayer() {
+        // Read by the player long ago; the session is kept in its own file.
+        File(noBackupFilesDir, "youtube-cookies.txt").delete()
         Native.ensureInit(this)
         YtDlp.start(this)
         Updater.start(this)
@@ -164,7 +175,8 @@ class MainActivity : Activity() {
     /** Looks after the player: the chosen theme, requests to the phone, the end. */
     private val watch = object : Runnable {
         override fun run() {
-            if (Native.finished() != null) {
+            Native.finished()?.let { why ->
+                if (why != "quit") Toast.makeText(this@MainActivity, "Плеер остановился: $why", Toast.LENGTH_LONG).show()
                 stopService(Intent(this@MainActivity, PlayerService::class.java))
                 finishAndRemoveTask()
                 return

@@ -115,6 +115,8 @@ pub struct App {
 
     pub queue: QueueState,
     transport: Transport,
+    /// Where a track broke off, for the next time it is started.
+    resume_point: Option<(crate::core::queue::QueueEntryId, u64)>,
     pub ytm: YtmState,
     pub sc: soundcloud::ScState,
     catalog_tx: Sender<CatalogRequest>,
@@ -260,6 +262,7 @@ impl App {
             list_scroll: 0,
             queue: QueueState::default(),
             transport: Transport::default(),
+            resume_point: None,
             ytm: YtmState::default(),
             sc: soundcloud::ScState::new(),
             catalog_tx,
@@ -344,6 +347,14 @@ impl App {
             Err(error) => {
                 self.config_save_error = Some(format!("Не удалось сохранить настройки: {error}"));
             }
+        }
+    }
+
+    /// A knob on the phone gives thirty values a second and its loop saves every few seconds
+    /// anyway: writing the file each time would hold up the player.
+    fn persist_later(&mut self) {
+        if !self.mobile {
+            self.persist_config();
         }
     }
 
@@ -492,11 +503,14 @@ impl App {
                     request_id,
                 } => self.handle_end_event(request_id, track_id),
                 AudioEvent::SourceExpired {
+                    network,
                     request_id,
                     track_id,
                     position_ms,
                     autoplay,
-                } => self.handle_expired(request_id, track_id, position_ms, autoplay),
+                } => {
+                    self.handle_expired(request_id, track_id, position_ms, autoplay, network);
+                }
                 AudioEvent::StreamMetadata { title } => {
                     if let Some(ref mut meta) = self.stream_now_playing
                         && self.snapshot.track_id == Some(meta.id)
@@ -656,7 +670,10 @@ impl App {
             (false, TransportState::Playing) | (true, TransportState::Paused) => {
                 self.toggle_pause()
             }
-            _ => {}
+            // A track still on its way must not start over a call or on the phone's speaker.
+            (false, _) => self.hold_opening(),
+            // The call is over before the track has even loaded.
+            (true, _) => self.release_opening(),
         }
     }
 
@@ -668,9 +685,12 @@ impl App {
     pub fn toggle_pause(&mut self) {
         match self.snapshot.state {
             TransportState::Playing => {
+                // The next track may be loading while this one still plays: it waits as well.
+                self.hold_opening();
                 let _ = self.audio.cmd_tx.send(AudioCommand::SetPaused(true));
             }
             TransportState::Paused => {
+                self.release_opening();
                 let _ = self.audio.cmd_tx.send(AudioCommand::SetPaused(false));
             }
             TransportState::Stopped => self.play_or_restart_queue(),
@@ -693,11 +713,16 @@ impl App {
     pub fn adjust_volume(&mut self, delta: f32) {
         let next = (self.config.volume + delta).clamp(0.0, 1.0);
         self.config.volume = (next * 100.0).round() / 100.0;
-        let _ = self
-            .audio
-            .cmd_tx
-            .send(AudioCommand::SetVolume(self.config.volume));
-        self.persist_config();
+        if self.mobile {
+            // Past the queue of commands: a knob fills it while the audio thread waits for the network.
+            self.audio.set_volume(self.config.volume);
+        } else {
+            let _ = self
+                .audio
+                .cmd_tx
+                .send(AudioCommand::SetVolume(self.config.volume));
+        }
+        self.persist_later();
     }
 
     pub fn adjust_speed(&mut self, delta: f32) {
@@ -710,7 +735,7 @@ impl App {
         if self.playing_live_stream() {
             self.set_status("Скорость не меняется для радио: это живой эфир");
         }
-        self.persist_config();
+        self.persist_later();
     }
 
     pub fn toggle_speed_pitch(&mut self) {
@@ -727,6 +752,14 @@ impl App {
             return track_ms;
         }
         (track_ms as f64 / f64::from(speed::clamp_speed(self.config.playback_speed))).round() as u64
+    }
+
+    /// The other way round: a place on the listener's clock → track time.
+    pub fn track_ms(&self, shown_ms: u64) -> u64 {
+        if self.playing_live_stream() {
+            return shown_ms;
+        }
+        (shown_ms as f64 * f64::from(speed::clamp_speed(self.config.playback_speed))).round() as u64
     }
 
     /// The current track streams from YouTube (it can be saved).
@@ -1258,10 +1291,14 @@ impl App {
         self.persist_config();
     }
 
-    pub fn open_settings(&mut self) {
+    pub fn refresh_devices(&mut self) {
         self.audio_devices = list_output_devices();
         self.audio_devices.sort();
         self.audio_devices.dedup();
+    }
+
+    pub fn open_settings(&mut self) {
+        self.refresh_devices();
         self.mobile_settings_scroll = 0;
         self.show_settings = true;
         self.hitboxes.invalidate();
